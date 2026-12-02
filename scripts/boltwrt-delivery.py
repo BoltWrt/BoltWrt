@@ -13,8 +13,8 @@ import subprocess
 import tarfile
 import tempfile
 
-TARGETS = {"x86-64": ("x86/64", "x86_64"),
-           "cmcc-rax3000m": ("mediatek/filogic", "aarch64_cortex-a53")}
+from boltwrt_product import TARGETS
+from boltwrt_inputs import bind, validate as validate_inputs
 
 
 def sha256(path):
@@ -54,7 +54,7 @@ def update_checksums(directory, prefix):
 
 
 def package_files(root, target, packages):
-    folder, architecture = TARGETS[target]
+    folder, architecture = TARGETS[target]["directory"], TARGETS[target]["packages_arch"]
     found = {}
     for directory in (root / "bin/packages" / architecture, root / "bin/targets" / folder / "packages"):
         for path in sorted(directory.rglob("*.apk")):
@@ -99,10 +99,13 @@ def add_bytes(archive, name, content):
 
 
 def stage(root, target):
-    folder, _ = TARGETS[target]
+    inputs, input_hash = validate_inputs(root, target)
+    folder = TARGETS[target]["directory"]
     directory = root / "bin/targets" / folder
     images = json.loads((root / f"logs/boltwrt/{target}-images.json").read_text())
     software = json.loads((root / f"logs/boltwrt/{target}-software.json").read_text())
+    for checked in (images, software):
+        bind(checked, input_hash)
     lock_path = root / "config/source-lock.json"
     lock_hash = sha256(lock_path)
     if images["source_lock_sha256"] != lock_hash or software["source_lock_sha256"] != lock_hash:
@@ -175,7 +178,8 @@ def stage(root, target):
         raise ValueError("source preparation evidence differs from the current source lock")
     record = {
         "target": target, "version": images["version"],
-        "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
+        "source_commit": inputs["source_commit"],
+        "build_inputs_sha256": input_hash, "build_inputs": inputs,
         "delivery_tool_sha256": sha256(Path(__file__)),
         "source_lock_sha256": lock_hash, "source_lock": json.loads(lock_path.read_text()),
         "feeds": {name: {key: value for key, value in info.items() if key != "effective_url"}
@@ -188,6 +192,7 @@ def stage(root, target):
                        "public_keys_sha256": {name: hashlib.sha256(content).hexdigest() for name, content in keys.items()}},
         "scope": "build/image/payload checks and installed APK delivery; runtime acceptance is recorded separately",
     }
+    validate_inputs(root, target)
     receipt = directory / (prefix + "-build.json")
     encoded = json.dumps(record, indent=2) + "\n"
     receipt.write_text(encoded)

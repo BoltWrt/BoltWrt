@@ -19,20 +19,21 @@ permissions:
   contents: read
 
 jobs:
+  source-checks:
+    uses: ./.github/workflows/check-source.yml
+
   build:
+    needs: source-checks
     name: Build BoltWrt (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86-64
-            target_dir: bin/targets/x86/64
           - target: cmcc-rax3000m
-            target_dir: bin/targets/mediatek/filogic
     uses: ./.github/workflows/build-firmware-target.yml
     with:
       target: ${{ matrix.target }}
-      target_dir: ${{ matrix.target_dir }}
       debug_on_failure: ${{ github.event_name == 'workflow_dispatch' && inputs.debug_on_failure }}
       cold_source_cache: ${{ github.event_name == 'workflow_dispatch' && inputs.cold_source_cache }}
 
@@ -44,11 +45,29 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout release verification tools
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download mandatory acceptance receipts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: BoltWrt-Acceptance_*
+          path: acceptance
+          merge-multiple: true
+
       - name: Download firmware artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: BoltWrt-Firmware_*
           path: firmware
+
+      - name: Verify release bytes against successful acceptance
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python3 scripts/boltwrt-release-gate.py verify-release --directory firmware --receipts acceptance --release-tag "$RELEASE_TAG"
 
       - name: Package existing firmware delivery format
         run: |

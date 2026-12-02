@@ -53,7 +53,11 @@ local function read(path) local f=assert(io.open(path,'rb'));local s=f:read('*a'
 local packages=assert(json.parse(read(directory .. '/packages.json')))
 local indexed={}
 for _,p in ipairs(packages) do assert(not indexed[p.name]); indexed[p.name]=p end
-local expected=os.getenv('BOLTWRT_TEST_RELEASE')=='4.1.0' and '26.11.11-r4' or '26.11.11-r3'
+local expected=os.getenv('BOLTWRT_TEST_PASSWALL_VERSION')
+if not expected then
+    local historical={['4.0.1']='26.11.11-r3',['4.1.0']='26.11.11-r4',['4.1.1']='26.11.11-r5'}
+    expected=assert(historical[os.getenv('BOLTWRT_TEST_RELEASE')], 'provide BOLTWRT_TEST_PASSWALL_VERSION from the candidate manifest')
+end
 assert(indexed['luci-app-passwall2'].version==expected,'wrong downstream PassWall2 release')
 local kernel=assert(indexed.kernel).version
 assert(kernel:match('^6%.12%.112~%x+%-r%d+$'),'unexpected packaged kernel ABI')
