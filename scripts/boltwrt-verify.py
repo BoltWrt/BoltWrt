@@ -12,29 +12,11 @@ import tempfile
 import zlib
 from pathlib import Path
 
+from boltwrt_product import TARGETS, baseline, SERVICE_PACKAGES, X86_SERVICE_PACKAGES, REMOVED_BACKENDS
 from boltwrt_version import PRODUCT_VERSION, version_from_tag
+from boltwrt_inputs import validate as validate_inputs
 
 ROOT = Path(__file__).resolve().parent.parent
-SERVICE_PACKAGES = {
-    "DNS": ("dnsmasq-full", "smartdns", "luci-app-smartdns"),
-    "DDNS": ("ddns-scripts", "ddns-scripts-aliyun", "ddns-scripts-services", "luci-app-ddns"),
-    "proxy": ("luci-app-passwall2", "haproxy", "sing-box", "xray-core", "geoview", "v2ray-plugin",
-              "v2ray-geoip", "v2ray-geosite", "shadowsocks-rust-sslocal",
-              "shadowsocksr-libev-ssr-local", "shadowsocksr-libev-ssr-redir", "simple-obfs-client"),
-    "SQM": ("sqm-scripts", "luci-app-sqm", "kmod-sched-cake", "kmod-ifb"),
-    "UPnP": ("miniupnpd-nftables", "luci-app-upnp"),
-    "OpenVPN": ("openvpn-openssl", "luci-app-openvpn"),
-    "ocserv": ("ocserv", "luci-app-ocserv"),
-    "frpc": ("frpc", "luci-app-frpc"),
-    "WireGuard": ("wireguard-tools", "kmod-wireguard", "luci-proto-wireguard"),
-    "network": ("firewall4", "nftables-json", "ucode", "ucode-mod-fs", "ucode-mod-ubus",
-                "ucode-mod-uci", "ppp", "ppp-mod-pppoe", "odhcp6c", "odhcpd-ipv6only"),
-    "web": ("luci-nginx", "nginx-ssl", "nginx-mod-luci", "nginx-mod-ubus", "nginx-ssl-util",
-            "uwsgi", "uwsgi-cgi-plugin", "uwsgi-luci-support", "uwsgi-syslog-plugin", "luci-theme-argon"),
-    "defaults": ("boltwrt-defaults",),
-}
-X86_SERVICE_PACKAGES = ("zabbix-agentd-basic", "ddns-scripts-cloudflare",
-                        "ddns-scripts-godaddy", "ddns-scripts-huaweicloud")
 
 
 def require(condition, message):
@@ -61,7 +43,7 @@ def product_version(release_tag=""):
 
 
 def image_prefix(version, target):
-    platform = "x86-64" if target == "x86-64" else "mediatek-filogic"
+    platform = TARGETS[target]["image_platform"]
     return f"boltwrt-{version}-{platform}-"
 
 
@@ -70,10 +52,10 @@ def image_metadata(directory, target, version):
     manifests = list(directory.glob(prefix + "*.manifest"))
     require(len(manifests) == 1, f"expected one current image manifest, found {len(manifests)}")
     profiles = json.loads((directory / "profiles.json").read_text())
-    platform = "x86/64" if target == "x86-64" else "mediatek/filogic"
+    platform = TARGETS[target]["directory"]
     require(profiles["version_number"] == version and profiles["target"] == platform,
             "image profile version/target mismatch")
-    require(profiles["linux_kernel"]["version"] == "6.12.112", "profile kernel mismatch")
+    require(profiles["linux_kernel"]["version"] == baseline(ROOT)["kernel"], "profile kernel mismatch")
     for profile in profiles["profiles"].values():
         profile_prefix = profile["image_prefix"]
         require(profile_prefix.startswith(prefix), "profile artifact product version/target mismatch")
@@ -87,8 +69,7 @@ def check_manifest(packages, target):
     require("opkg" not in packages and any(p in packages for p in ("apk-mbedtls", "apk-openssl")),
             "manifest does not contain an APK-only package manager")
     require("uhttpd" not in packages, "unexpected second web server in image")
-    obsolete = {"hysteria", "naiveproxy", "tuic-client",
-                "shadowsocks-libev-ss-local", "shadowsocks-libev-ss-redir", "shadowsocks-libev-ss-server"} & packages.keys()
+    obsolete = set(REMOVED_BACKENDS) & packages.keys()
     require(not obsolete, f"upstream policy excludes standalone backends: {sorted(obsolete)}")
     extra_themes = {p for p in packages if p.startswith("luci-theme-") and p != "luci-theme-argon"}
     require(not extra_themes, f"fixed-theme policy excludes: {sorted(extra_themes)}")
@@ -98,7 +79,7 @@ def check_manifest(packages, target):
     if target == "x86-64":
         missing = set(X86_SERVICE_PACKAGES) - packages.keys()
         require(not missing, f"x86 services/providers missing: {sorted(missing)}")
-    require(packages.get("kernel", "").startswith("6.12.112"), "unexpected built kernel")
+    require(re.fullmatch(re.escape(baseline(ROOT)["kernel"]) + r"(?:[-~+].*)?", packages.get("kernel", "")), "unexpected built kernel")
 
 
 def check_disk_gpt(image, header):
@@ -267,7 +248,7 @@ def check_rax_fit_budget(directory, version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", choices=("x86-64", "cmcc-rax3000m"))
+    parser.add_argument("target", choices=TARGETS)
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--release-tag", default="", help="check the version from the pushed tag")
     parser.add_argument("--rax-budget-only", action="store_true",
@@ -279,9 +260,10 @@ def main():
         directory = args.directory or ROOT / "bin/targets/mediatek/filogic"
         print(json.dumps(check_rax_fit_budget(directory, version), indent=2))
         return
+    _, input_hash = validate_inputs(ROOT, args.target)
     subprocess.run([sys.executable, str(ROOT / "scripts/boltwrt-config.py"), args.target,
                     "--check-only", "--release-tag", args.release_tag], check=True)
-    target = "x86/64" if args.target == "x86-64" else "mediatek/filogic"
+    target = TARGETS[args.target]["directory"]
     directory = args.directory or ROOT / "bin/targets" / target
     manifest, profiles = image_metadata(directory, args.target, version)
     packages = {}
@@ -294,6 +276,7 @@ def main():
     # The locked sch_cake module provides both cake and cake_mq. A package
     # manifest cannot establish which qdisc is active; that needs runtime checks.
     record = {"target": args.target, "version": version, "manifest": manifest.name,
+              "build_inputs_sha256": input_hash,
               "source_lock_sha256": digest(ROOT / "config/source-lock.json"),
               "manifest_sha256": digest(manifest), "packages": packages, "images": {}}
     for profile in profiles["profiles"].values():
@@ -344,6 +327,7 @@ def main():
                     path = directory / f"{prefix}{medium}-{ddr}-{kind}"
                     require(path.is_file() and path.stat().st_size > 0, f"missing hardware artifact: {path.name}")
                     record["images"][path.name] = {"bytes": path.stat().st_size, "sha256": digest(path)}
+    validate_inputs(ROOT, args.target)
     destination = ROOT / "logs/boltwrt" / f"{args.target}-images.json"
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(record, indent=2) + "\n")

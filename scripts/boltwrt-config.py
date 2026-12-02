@@ -8,22 +8,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+from boltwrt_product import TARGETS, baseline, PASSWALL_BASIC_CORES, PASSWALL_CLIENT_BACKENDS, REMOVED_BACKENDS
+
 from boltwrt_version import version_from_tag
 
 ROOT = Path(__file__).resolve().parent.parent
-TARGETS = ("x86-64", "cmcc-rax3000m")
-PASSWALL_CLIENT_BACKENDS = {
-    "Haproxy": ("haproxy",),
-    "Shadowsocks_Rust_Client": ("shadowsocks-rust-sslocal",),
-    "ShadowsocksR_Libev_Client": ("shadowsocksr-libev-ssr-local", "shadowsocksr-libev-ssr-redir"),
-    "Simple_Obfs": ("simple-obfs-client",),
-    "V2ray_Plugin": ("v2ray-plugin",),
-}
-REMOVED_BACKENDS = ("hysteria", "naiveproxy", "tuic-client",
-                    "shadowsocks-libev-ss-local", "shadowsocks-libev-ss-redir",
-                    "shadowsocks-libev-ss-server")
-PASSWALL_BASIC_CORES = {"Xray": ("xray-core",), "SingBox": ("sing-box",),
-                       "All": ("xray-core", "sing-box")}
 
 
 def read_config(path):
@@ -61,11 +50,12 @@ def requested(target, release_tag=""):
 def verify(target, release_tag=""):
     want = requested(target, release_tag)
     actual = read_config(ROOT / ".config")
+    versions = baseline(ROOT)
     required = {
         "CONFIG_USE_APK": "y",
-        "CONFIG_LINUX_6_12": "y",
-        "CONFIG_GCC_VERSION": '"14.3.0"',
-        "CONFIG_BINUTILS_VERSION": '"2.44"',
+        "CONFIG_LINUX_" + "_".join(versions["kernel"].split(".")[:2]): "y",
+        "CONFIG_GCC_VERSION": json.dumps(versions["gcc"]),
+        "CONFIG_BINUTILS_VERSION": json.dumps(versions["binutils"]),
         "CONFIG_USE_MUSL": "y",
         "CONFIG_PACKAGE_opkg": "n",
     }

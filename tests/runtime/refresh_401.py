@@ -17,12 +17,16 @@ import secrets
 import shlex
 import ssl
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 import urllib.parse
 
 import qemu_runtime as qemu
 from apk_fixture import write_fixture
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from boltwrt_product import baseline, runtime_release, source_lock
 
 GUEST = Path(__file__).with_name("guest")
 
@@ -32,6 +36,8 @@ class Case:
         self.args = args
         self.results = {"status": "running", "candidate_release": args.release,
                         "steps": {}, "boot_ids": [],
+                        "inputs": {"source_sha256": args.sha256, "upgrade_sha256": args.upgrade_sha256,
+                                   "apk_sha256": qemu.digest(args.apk) if args.apk else None},
                         "tooling_sha256": {
                             "refresh_401.py": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                             "qemu_runtime.py": hashlib.sha256(Path(qemu.__file__).read_bytes()).hexdigest(),
@@ -46,7 +52,8 @@ class Case:
 
     def step(self, label, command, *, payload=None, timeout=180):
         self.phase = label
-        command = "export BOLTWRT_TEST_RELEASE=" + shlex.quote(self.args.release) + "\n" + command
+        command = ("export BOLTWRT_TEST_RELEASE=" + shlex.quote(self.args.release) +
+                   " BOLTWRT_TEST_KERNEL=" + shlex.quote(baseline()["kernel"]) + "\n" + command)
         result = self.ssh(command, payload=payload, timeout=timeout)
         (self.args.evidence / (label + ".log")).write_bytes(result.stdout + result.stderr)
         self.results["steps"][label] = {"returncode": result.returncode}
@@ -375,7 +382,7 @@ def main():
     for name in ("case", "evidence", "source"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--release", choices=("4.0.1", "4.1.0"), default="4.1.0",
+    parser.add_argument("--release", type=runtime_release, default=source_lock()["version"],
                         help="expected candidate release; the upgrade baseline remains 4.0.0")
     parser.add_argument("--upgrade-image", type=Path)
     parser.add_argument("--upgrade-sha256")

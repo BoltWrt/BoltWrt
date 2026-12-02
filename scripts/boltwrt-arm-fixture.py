@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Compose/check the auxiliary armsr VM fixture; never grant product acceptance."""
 import argparse
-import ast
 import hashlib
 import json
 import os
@@ -10,6 +9,8 @@ import re
 import subprocess
 import sys
 import tempfile
+
+from boltwrt_product import baseline, PASSWALL_CLIENT_BACKENDS, SERVICE_PACKAGES
 
 OVERRIDES = {"CONFIG_TARGET_ROOTFS_EXT4FS": ("n", "y")}
 RAX_IMAGE_OPTIONS = {
@@ -21,13 +22,6 @@ RAX_HARDWARE = {
     "CONFIG_TARGET_mediatek_filogic_DEVICE_cmcc_rax3000m",
     *("CONFIG_PACKAGE_u-boot-mt7981_cmcc_rax3000m-" + item
       for item in ("emmc-ddr3", "emmc-ddr4", "nand-ddr3", "nand-ddr4")),
-}
-BACKENDS = {
-    "Haproxy": ("haproxy",),
-    "Shadowsocks_Rust_Client": ("shadowsocks-rust-sslocal",),
-    "ShadowsocksR_Libev_Client": ("shadowsocksr-libev-ssr-local", "shadowsocksr-libev-ssr-redir"),
-    "Simple_Obfs": ("simple-obfs-client",),
-    "V2ray_Plugin": ("v2ray-plugin",),
 }
 MANIFEST_EXTRA = {"luci-base", "luci-app-samba4", "samba4-server", "wsdd2"}
 
@@ -90,18 +84,20 @@ def compose(root):
 
 def check(root, want):
     actual = read_config(root / ".config")
+    versions = baseline(root)
     required = dict(want, CONFIG_ARCH='"aarch64"', CONFIG_CPU_TYPE='"generic"',
                     CONFIG_TARGET_BOARD='"armsr"', CONFIG_TARGET_SUBTARGET='"armv8"',
                     CONFIG_TARGET_ARCH_PACKAGES='"aarch64_generic"', CONFIG_USE_APK="y",
-                    CONFIG_LINUX_6_12="y", CONFIG_GCC_VERSION='"14.3.0"',
-                    CONFIG_BINUTILS_VERSION='"2.44"', CONFIG_USE_MUSL="y",
+                    CONFIG_GCC_VERSION=json.dumps(versions["gcc"]),
+                    CONFIG_BINUTILS_VERSION=json.dumps(versions["binutils"]), CONFIG_USE_MUSL="y",
                     CONFIG_PACKAGE_opkg="n", CONFIG_PACKAGE_uhttpd="n")
+    required["CONFIG_LINUX_" + "_".join(versions["kernel"].split(".")[:2])] = "y"
     errors = [f"{key}: expected {value}, resolved {actual.get(key, 'n')}"
               for key, value in required.items() if actual.get(key, "n") != value]
     for key in RAX_HARDWARE:
         if actual.get(key, "n") != "n":
             errors.append(f"RAX hardware selected in auxiliary fixture: {key}")
-    for option, packages in BACKENDS.items():
+    for option, packages in PASSWALL_CLIENT_BACKENDS.items():
         if actual.get("CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_" + option) == "y":
             for package in packages:
                 if actual.get("CONFIG_PACKAGE_" + package) != "y":
@@ -114,24 +110,10 @@ def check(root, want):
 
 
 def service_packages(root):
-    """Read only the literal policy; never execute the product checker or its CLI."""
-    path = root / "scripts/boltwrt-verify.py"
-    tree = ast.parse(path.read_text(), filename=str(path))
-    assignments = [node for node in tree.body if isinstance(node, ast.Assign)
-                   and any(isinstance(target, ast.Name) and target.id == "SERVICE_PACKAGES"
-                           for target in node.targets)]
-    if len(assignments) != 1:
-        raise ValueError("expected one literal SERVICE_PACKAGES policy")
-    groups = ast.literal_eval(assignments[0].value)
-    if (not isinstance(groups, dict) or not groups
-            or any(not isinstance(group, str) or not isinstance(names, (tuple, list))
-                   or not names or any(not isinstance(name, str) or not name for name in names)
-                   for group, names in groups.items())):
-        raise ValueError("unexpected SERVICE_PACKAGES policy shape")
-    return groups
+    return SERVICE_PACKAGES
 
 
-def manifest_evidence(path, groups):
+def manifest_evidence(path, groups, kernel):
     packages = {}
     for number, line in enumerate(path.read_text().splitlines(), 1):
         match = re.fullmatch(r"([^\s]+) - ([^\s]+)", line)
@@ -146,8 +128,8 @@ def manifest_evidence(path, groups):
         raise ValueError("manifest contains excluded package manager/web server")
     if not any(name in packages for name in ("apk-mbedtls", "apk-openssl")):
         raise ValueError("manifest missing APK TLS backend")
-    if not re.fullmatch(r"6\.12\.112(?:[-~+].*)?", packages.get("kernel", "")):
-        raise ValueError("manifest kernel is not 6.12.112")
+    if not re.fullmatch(re.escape(kernel) + r"(?:[-~+].*)?", packages.get("kernel", "")):
+        raise ValueError("manifest kernel differs from the locked baseline")
     return {"path": str(path), "sha256": sha(path), "packages": packages,
             "required_service_groups": groups, "extra_required_packages": sorted(MANIFEST_EXTRA),
             "scope": "actual supplied image manifest; no runtime proof"}
@@ -156,7 +138,7 @@ def manifest_evidence(path, groups):
 def input_hashes(root, names):
     return {name: sha(root / name) for name in (*names, "config/source-lock.json",
             "config/targets/cmcc-rax3000m.txt", "scripts/boltwrt-arm-fixture.py",
-            "scripts/boltwrt-verify.py")}
+            "scripts/boltwrt-verify.py", "scripts/boltwrt_product.py")}
 
 
 def prepare_history(out):
@@ -254,7 +236,7 @@ def main():
         manifest = manifest.resolve(strict=True)
         if not manifest.is_relative_to(root / "bin/targets/armsr/armv8"):
             raise ValueError("manifest must be from this root's bin/targets/armsr/armv8")
-        evidence["manifest"] = manifest_evidence(manifest, service_packages(root))
+        evidence["manifest"] = manifest_evidence(manifest, service_packages(root), baseline(root)["kernel"])
         evidence["scope"] = "resolved auxiliary config and actual manifest; no runtime acceptance"
     if args.check_only:
         # Inspection cannot create/refresh prepare success provenance.

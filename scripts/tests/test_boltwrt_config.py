@@ -20,6 +20,7 @@ class ConfigTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         (self.root / "config/targets").mkdir(parents=True)
         (self.root / "config/version.txt").write_text("")
+        (self.root / "config/source-lock.json").write_text((config.ROOT / "config/source-lock.json").read_text())
         (self.root / "config/targets/x86-64.txt").write_text("")
         self.actual = {
             "CONFIG_USE_APK": "y", "CONFIG_LINUX_6_12": "y",
@@ -76,6 +77,17 @@ class ConfigTests(unittest.TestCase):
         self.verify(())
         record = json.loads((self.root / "logs/boltwrt/x86-64-config.json").read_text())
         self.assertNotIn("haproxy", record["packages"])
+
+    def test_toolchain_requirements_follow_the_lock_instead_of_python_literals(self):
+        path = self.root / 'config/source-lock.json'
+        lock = json.loads(path.read_text())
+        lock['upstream'].update(kernel='6.18.1', gcc='15.2.0', binutils='2.45')
+        path.write_text(json.dumps(lock))
+        with self.assertRaisesRegex(ValueError, 'CONFIG_LINUX_6_18'):
+            self.verify(())
+        self.actual.pop('CONFIG_LINUX_6_12')
+        self.actual.update(CONFIG_LINUX_6_18='y', CONFIG_GCC_VERSION='"15.2.0"', CONFIG_BINUTILS_VERSION='"2.45"')
+        self.verify(())
 
     def test_release_tag_drives_config_generation_and_check_only(self):
         fragment = self.root / "config/version.txt"
