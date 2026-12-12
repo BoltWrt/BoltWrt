@@ -269,7 +269,7 @@ jobs:
     name: Accept exact firmware artifacts
     needs: compile
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 360
     env:
       TARGET: ${{ inputs.target }}
       FIRMWARE_ARTIFACT_ID: ${{ needs.compile.outputs.firmware_id }}
@@ -296,13 +296,15 @@ jobs:
         run: |
           sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://mirrors.tuna.tsinghua.edu.cn/ubuntu|g' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils openssh-client openssl curl
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf openssh-client openssl curl
 
       - name: Fetch the hash-pinned original upgrade baseline
         if: inputs.target == 'x86-64'
         run: |
           baseline_url=$(python3 scripts/boltwrt-release-gate.py baseline-url)
           curl --fail --location --retry 3 --proto '=https' --tlsv1.2 "$baseline_url" -o "$RUNNER_TEMP/baseline.tar.gz"
+          historical_url=$(python3 scripts/boltwrt-release-gate.py baseline-url --baseline-release 4.0.0)
+          curl --fail --location --retry 3 --proto '=https' --tlsv1.2 "$historical_url" -o "$RUNNER_TEMP/historical-baseline.tar.gz"
 
       - name: Require acceptance of the downloaded bytes
         run: |
@@ -310,6 +312,7 @@ jobs:
             --target "$TARGET" --artifact-id "$FIRMWARE_ARTIFACT_ID" \
             --directory "$PWD/runtime/images" --checks "$PWD/runtime/checks/boltwrt" \
             --baseline-archive "$RUNNER_TEMP/baseline.tar.gz" --work "$RUNNER_TEMP/bw" \
+            --historical-baseline-archive "$RUNNER_TEMP/historical-baseline.tar.gz" \
             --release-tag "$BOLTWRT_RELEASE_TAG" --output "$RUNNER_TEMP/acceptance/$TARGET.json"
 
       - name: Upload public acceptance receipt only

@@ -32,6 +32,11 @@ expect network.lan.proto static
 expect network.lan.ipaddr 10.126.0.1
 expect network.lan.netmask 255.255.255.0
 expect system.@system[0].hostname "boltwrt-upgrade-$intent"
+[ "$(cat /proc/sys/kernel/hostname)" = "boltwrt-upgrade-$intent" ] || fail 'running hostname differs'
+lan=$(ubus call network.interface.lan status) || fail 'LAN ubus status unavailable'
+[ "$(jsonfilter -s "$lan" -e '@.up')" = true ] || fail 'retained LAN is not up'
+[ "$(jsonfilter -s "$lan" -e '@["ipv4-address"][*].address')" = 10.126.0.1 ] || fail 'actual management address differs'
+[ "$(jsonfilter -s "$lan" -e '@["ipv4-address"][*].mask')" = 24 ] || fail 'actual management mask differs'
 expect system.ntp.enabled 0
 expect system.ntp.server time.fixture.invalid
 expect luci.main.mediaurlbase /luci-static/argon

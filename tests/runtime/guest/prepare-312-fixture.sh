@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run only inside an isolated, freshly booted official 3.1.2 or 4.0.0 x86 guest.
+# Run only inside an isolated, freshly booted official x86 guest.
 # This creates a fixture and a preflight backup; it never flashes or reboots.
 set -eu
 export LC_ALL=C
@@ -10,7 +10,7 @@ trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FIXTURE_PREPARE_INCOMPLETE: inspect this g
 [ "$(id -u)" = 0 ] || fail 'root required in the disposable guest'
 intent=${1:-}
 source_version=${2:-3.1.2}
-case "$intent/$source_version" in enabled/3.1.2|disabled/3.1.2|enabled/4.0.0|disabled/4.0.0) ;; *) fail 'usage: prepare-312-fixture.sh enabled|disabled [3.1.2|4.0.0]';; esac
+case "$intent/$source_version" in enabled/3.1.2|disabled/3.1.2|enabled/4.0.0|disabled/4.0.0|enabled/4.1.1|disabled/4.1.1) ;; *) fail 'usage: prepare-312-fixture.sh enabled|disabled [3.1.2|4.0.0|4.1.1]';; esac
 . /etc/openwrt_release
 [ "$DISTRIB_ID/$DISTRIB_RELEASE/$DISTRIB_TARGET" = "BoltWrt/$source_version/x86/64" ] || fail 'unexpected source release or target'
 for tool in uci openssl sha256sum ls awk sysupgrade tar haproxy cmp mktemp sed grep; do
@@ -22,7 +22,7 @@ negative=/usr/local/boltwrt-upgrade-negative-control
 [ ! -e "$negative" ] && [ ! -L "$negative" ] || fail 'negative control already exists'
 case "$source_version" in
     3.1.2) [ -f /usr/lib/opkg/status ] && command -v opkg >/dev/null || fail 'source opkg database/executable absent';;
-    4.0.0) [ -f /lib/apk/db/installed ] && command -v apk >/dev/null || fail 'source APK database/executable absent';;
+    4.0.0|4.1.1) [ -f /lib/apk/db/installed ] && command -v apk >/dev/null || fail 'source APK database/executable absent';;
 esac
 [ -x /etc/init.d/haproxy ] || fail 'old haproxy init absent'
 [ -f /rom/etc/haproxy.cfg ] && cmp -s /etc/haproxy.cfg /rom/etc/haproxy.cfg || fail 'haproxy config is not the untouched image default'

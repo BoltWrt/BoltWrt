@@ -9,11 +9,22 @@ umask 077
 [ "$(uci -q get passwall2_server.@global[0].enable)" = 0 ]
 [ "$(uci -q get passwall2.bw401_xray_tls.transport)" = raw ]
 [ "$(uci -q get passwall2_server.bw401_vless_tls.bind_local)" = 1 ]
-for attempt in $(seq 1 90); do
-    [ ! -f /var/lock/passwall2_ready.lock ] || break
-    sleep 1
-done
-[ -f /var/lock/passwall2_ready.lock ]
+case "${1:-}" in
+    '')
+        for attempt in $(seq 1 90); do
+            [ ! -f /var/lock/passwall2_ready.lock ] || break
+            sleep 1
+        done
+        [ -f /var/lock/passwall2_ready.lock ]
+        ;;
+    --manual-start)
+        # A deliberately disabled init service does not run boot_func and
+        # therefore must not be required to fabricate its boot-ready marker.
+        # This case still performs the real explicit start and traffic below.
+        ! /etc/init.d/passwall2 enabled
+        ;;
+    *) echo 'usage: client-init-401.sh [--manual-start]' >&2; exit 2;;
+esac
 report=$(mktemp -d /tmp/boltwrt-401-client-init.XXXXXX)
 for name in passwall2 passwall2_server dhcp; do cp -p "/etc/config/$name" "$report/$name.original"; done
 if [ -f /etc/crontabs/root ]; then cp -p /etc/crontabs/root "$report/root.crontab.original"; fi
