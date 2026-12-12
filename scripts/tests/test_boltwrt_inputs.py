@@ -171,6 +171,7 @@ class BuildInputTests(unittest.TestCase):
         directory.mkdir(parents=True)
         hostname = directory / 'hostname'
         hostname.write_text('fixture-router\n')
+        hostname.chmod(0o644)
         with self.assertRaisesRegex(ValueError, 'custom rootfs files overlay'):
             inputs.check_snapshot(self.root, 'x86-64')
         inputs.freeze(self.root, 'x86-64')
