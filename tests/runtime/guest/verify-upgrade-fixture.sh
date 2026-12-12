@@ -1,14 +1,29 @@
 #!/bin/sh
-# Local post-upgrade evidence only; no reload, restart, repair or flash.
+# Local preserved-state evidence only; no reload, restart, repair or flash.
 set -eu
 export LC_ALL=C
 metadata() { ls -ldn "$1" | awk '{print $1, $3, $4}'; }
 umask 077
 fail() { echo "UPGRADE_FIXTURE_FAILED: $*" >&2; exit 1; }
+check_negative_control() {
+    local marker_mode=$1 marker_path=$2
+    case "$marker_mode" in
+        upgrade)
+            [ ! -e "$marker_path" ] && [ ! -L "$marker_path" ] || fail 'unregistered negative control survived'
+            ;;
+        fresh-reboot)
+            [ -f "$marker_path" ] && [ ! -L "$marker_path" ] || fail 'ordinary reboot did not retain the regular negative control'
+            printf '%s\n' 'this-unregistered-file-must-not-survive-sysupgrade' | cmp -s - "$marker_path" || fail 'ordinary reboot changed the negative control contents'
+            ;;
+        *) fail 'invalid verification mode';;
+    esac
+}
 [ "$(id -u)" = 0 ] || fail 'root required in the disposable guest'
 intent=${1:-}
 release=${2:-4.0.0}
+verification_mode=${3:-upgrade}
 case "$intent" in enabled|disabled) ;; *) fail "invalid intent";; esac
+case "$verification_mode" in upgrade|fresh-reboot) ;; *) fail 'invalid verification mode';; esac
 printf '%s\n' "$release" | grep -Eq '^(4\.0\.(0|1)|4\.[1-9][0-9]*\.(0|[1-9][0-9]*)(-rc[1-9][0-9]*)?)$' || fail 'unsupported release format'
 . /etc/openwrt_release
 [ "$DISTRIB_ID/$DISTRIB_RELEASE/$DISTRIB_TARGET" = "BoltWrt/$release/x86/64" ] || fail 'unexpected upgraded release or target'
@@ -26,12 +41,17 @@ while read -r mode uid gid path extra; do
     [ "$(metadata "$path")" = "$mode $uid $gid" ] || fail "mode/owner mismatch: $path"
 done < "$root/metadata"
 [ "$(metadata "$root/metadata")" = '-rw------- 0 0' ] || fail 'metadata permissions changed'
-[ ! -e /usr/local/boltwrt-upgrade-negative-control ] && [ ! -L /usr/local/boltwrt-upgrade-negative-control ] || fail 'unregistered negative control survived'
+check_negative_control "$verification_mode" /usr/local/boltwrt-upgrade-negative-control
 expect() { [ "$(uci get "$1")" = "$2" ] || fail "retained UCI mismatch: $1"; }
 expect network.lan.proto static
 expect network.lan.ipaddr 10.126.0.1
 expect network.lan.netmask 255.255.255.0
 expect system.@system[0].hostname "boltwrt-upgrade-$intent"
+[ "$(cat /proc/sys/kernel/hostname)" = "boltwrt-upgrade-$intent" ] || fail 'running hostname differs'
+lan=$(ubus call network.interface.lan status) || fail 'LAN ubus status unavailable'
+[ "$(jsonfilter -s "$lan" -e '@.up')" = true ] || fail 'retained LAN is not up'
+[ "$(jsonfilter -s "$lan" -e '@["ipv4-address"][*].address')" = 10.126.0.1 ] || fail 'actual management address differs'
+[ "$(jsonfilter -s "$lan" -e '@["ipv4-address"][*].mask')" = 24 ] || fail 'actual management mask differs'
 expect system.ntp.enabled 0
 expect system.ntp.server time.fixture.invalid
 expect luci.main.mediaurlbase /luci-static/argon
