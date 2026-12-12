@@ -120,6 +120,9 @@ class Case:
 
     def ready(self, release, previous=None):
         deadline = time.monotonic() + 900
+        self._readiness_calls = getattr(self, '_readiness_calls', 0) + 1
+        receipt = self.args.evidence / ('readiness-%02d.jsonl' % self._readiness_calls)
+        attempts = 0
         # Dropbear starts before nginx and sysntpd. Waiting for SSH alone can
         # inspect an unfinished first boot before init's persistence sync.
         # sysntpd is S98; its service registration also exists when the retained
@@ -131,6 +134,9 @@ printf '%s\\n' "$DISTRIB_RELEASE"
 ubus call system board >/dev/null
 ubus call service list '{"name":"sysntpd"}' | jsonfilter -e '@.sysntpd' | grep -q .
 if [ "$(uci -q get system.ntp.enabled)" != 0 ]; then pidof ntpd >/dev/null; fi
+# S98 can register before S99 has even started. logd's ring is from this boot.
+boot_log=$(logread) || exit 1
+printf '%s\\n' "$boot_log" | grep -F 'procd: - init complete -' >/dev/null
 lua - <<'LUA'
 -- S99 service wrappers can still have delayed boot workers after SSH/S98.
 -- Wait for their genuine completion before changing or checking services.
@@ -149,18 +155,31 @@ end
 LUA
 """
         while time.monotonic() < deadline:
+            attempts += 1
+            item = {'attempt': attempts, 'elapsed_seconds': round(time.monotonic() - deadline + 900, 3)}
             try:
                 result = self.ssh(command, timeout=12)
                 lines = result.stdout.decode().splitlines()
+                item.update(returncode=result.returncode, stdout=result.stdout.decode(errors='replace'),
+                            stderr=result.stderr.decode(errors='replace'))
+                with receipt.open('a') as stream:
+                    stream.write(json.dumps(item) + '\n')
                 if result.returncode == 0 and len(lines) == 2 and lines[1] == release and lines[0] != previous:
                     assert re.fullmatch(r"[0-9a-f-]{36}", lines[0])
                     self.known = True
                     self.results["boot_ids"].append(lines[0])
+                    self.results.setdefault('private_readiness_evidence', {})[receipt.name] = {
+                        'attempts': attempts, 'sha256': qemu.digest(receipt)}
                     self.save()
                     return lines[0]
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            except (OSError, subprocess.TimeoutExpired) as error:
+                item.update(error_type=type(error).__name__, error=str(error))
+                with receipt.open('a') as stream:
+                    stream.write(json.dumps(item) + '\n')
             time.sleep(2)
+        self.results.setdefault('private_readiness_evidence', {})[receipt.name] = {
+            'attempts': attempts, 'sha256': qemu.digest(receipt), 'status': 'failed_deadline'}
+        self.save()
         raise TimeoutError("expected release and new boot did not become ready")
 
     def upload(self, local, remote):
@@ -177,22 +196,32 @@ LUA
         # Guest /tmp is lost at reboot/QMP shutdown. These fixtures use private
         # test credentials; retain their configs, core logs and negative controls
         # beside the private case evidence, never in release artifacts.
-        result = self.ssh("""set -eu
-set --
-for path in /tmp/boltwrt-401-generated /tmp/boltwrt-401-proxy.* /tmp/boltwrt-401-apk.* /tmp/boltwrt-401-acl.* /tmp/boltwrt-401-client-init.* /tmp/boltwrt-401-idempotence.log; do
-    [ ! -e "$path" ] || set -- "$@" "$path"
-done
-[ "$#" -gt 0 ]
-tar -czf - "$@"
-""", timeout=60)
-        if result.returncode:
-            raise RuntimeError("could not retain private native runtime evidence")
+        for name in ('capture-runtime.sh', 'capture-runtime.lua'):
+            self.upload(GUEST / name, '/tmp/boltwrt-' + name)
+        timed_out = None
+        try:
+            result = self.ssh('sh /tmp/boltwrt-capture-runtime.sh', timeout=60)
+            output, errors, returncode = result.stdout, result.stderr, result.returncode
+        except subprocess.TimeoutExpired as error:
+            timed_out = error
+            output, errors, returncode = error.stdout or b'', error.stderr or b'', None
         path = self.args.evidence / (label + "-native-runtime.tar.gz")
-        path.write_bytes(result.stdout)
+        path.write_bytes(output)
+        stderr = self.args.evidence / (label + '-native-runtime.stderr')
+        stderr.write_bytes(errors)
         self.results.setdefault("private_runtime_evidence", {})[path.name] = {
-            "bytes": len(result.stdout), "sha256": hashlib.sha256(result.stdout).hexdigest(),
+            "bytes": len(output), "sha256": hashlib.sha256(output).hexdigest(),
+            'returncode': returncode, 'stderr': stderr.name,
+            'stderr_sha256': hashlib.sha256(errors).hexdigest(),
         }
+        if timed_out is not None:
+            self.results['private_runtime_evidence'][path.name].update(
+                error_type='TimeoutExpired', timeout_seconds=timed_out.timeout)
         self.save()
+        if timed_out is not None:
+            raise timed_out
+        if returncode:
+            raise RuntimeError("could not retain complete private native runtime evidence; raw streams preserved")
 
     def verify_packages(self, label, manifest=None):
         manifest = manifest or self.candidate_manifest
@@ -241,7 +270,7 @@ grep -A 5 'Name:[[:space:]]*fixture\\.boltwrt\\.example\\.com' /tmp/boltwrt-pres
                   shlex.quote(release) + " lua /tmp/" + self.fixture + " prepare")
         if self.args.fixture_profile == "current-411":
             action = "enable" if self.args.intent == "enabled" else "disable"
-            self.step("prepare-client-enable-intent", f"set -eu\n/etc/init.d/passwall2 {action}\n/etc/init.d/passwall2_server {action}\nhostname \"$(uci -q get system.@system[0].hostname)\"\n/etc/init.d/network reload", timeout=300)
+            self.step("prepare-client-enable-intent", f"set -eu\n/etc/init.d/passwall2 {action}\n/etc/init.d/passwall2_server {action}\nprintf '%s\\n' \"$(uci -q get system.@system[0].hostname)\" > /proc/sys/kernel/hostname\n/etc/init.d/network reload", timeout=300)
             self.fixture_services("original-client-flow", activate=True)
         self.step("activate-fixture-certificate", "/etc/init.d/nginx reload")
 
@@ -415,6 +444,19 @@ echo 'No persistent migration credential copies remain.'
         assert state == self.identity, "retained password/SSH identity changed"
         self.web(label + "-web", upgraded=True)
 
+    def reboot_candidate(self):
+        # Extended checks may themselves reboot the guest. Read its current
+        # boot immediately before this reboot rather than reuse an older ID.
+        previous = self.step("before-real-reboot-boot-id", "cat /proc/sys/kernel/random/boot_id").decode().strip()
+        assert re.fullmatch(r"[0-9a-f-]{36}", previous), "invalid current boot ID"
+        self.phase = "real-reboot"
+        trigger = self.ssh("nohup /sbin/reboot >/dev/console 2>&1 </dev/null &")
+        assert trigger.returncode in (0, 255)
+        self.results["steps"]["real-reboot"] = {"trigger_returncode": trigger.returncode,
+            "previous_boot_id": previous, "console_log": "serial.log"}
+        self.save()
+        return self.ready(self.args.release, previous=previous)
+
     def run(self):
         args = self.args
         os.umask(0o077)
@@ -497,19 +539,14 @@ echo 'No persistent migration credential copies remain.'
             if args.advanced_runtime:
                 self.advanced()
             self.capture_runtime("before-reboot")
-        self.phase = "real-reboot"
-        trigger = self.ssh("nohup /sbin/reboot >/dev/console 2>&1 </dev/null &")
-        assert trigger.returncode in (0, 255)
-        self.results["steps"]["real-reboot"] = {"trigger_returncode": trigger.returncode, "console_log": "serial.log"}
-        self.save()
-        boot = self.ready(args.release, previous=boot)
+        boot = self.reboot_candidate()
         if args.upgrade_image:
             self.verify_upgrade("after-reboot")
         else:
             self.verify_packages("rebooted-fresh-packages")
             for name in ("verify-upgrade-fixture.sh", self.fixture):
                 self.upload(GUEST / name, "/tmp/" + name)
-            self.step("rebooted-fresh-local", f"set -e\nsh /tmp/verify-upgrade-fixture.sh {args.intent} {args.release}\nlua /tmp/{self.fixture} verify")
+            self.step("rebooted-fresh-local", f"set -e\nsh /tmp/verify-upgrade-fixture.sh {args.intent} {args.release} fresh-reboot\nlua /tmp/{self.fixture} verify")
             self.fixture_services("rebooted-fresh-preserved-client-flow")
             self.web("rebooted-fresh-web", upgraded=True)
         if args.rollback_image:
@@ -598,8 +635,9 @@ def main():
             if case.launched and case.known:
                 try:
                     case.capture_runtime("failure")
-                except (OSError, RuntimeError, subprocess.TimeoutExpired):
-                    pass
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as capture_error:
+                    case.results['runtime_capture_error'] = {
+                        'error_type': type(capture_error).__name__, 'error': str(capture_error)}
             case.save()
         print(json.dumps({"status": "failed", "phase": case.phase, "error_type": type(error).__name__}), flush=True)
         return 1

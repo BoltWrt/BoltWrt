@@ -207,6 +207,31 @@ class ReleaseGateTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'changed during execution'):
             case.advanced()
 
+    def test_outer_reboot_reads_the_current_guest_id_after_extended_checks(self):
+        directory = Path(spec.origin).parents[1] / 'tests/runtime'
+        runner_spec = importlib.util.spec_from_file_location('runtime_reboot_test', directory / 'refresh_401.py')
+        runner = importlib.util.module_from_spec(runner_spec)
+        with patch.object(sys, 'path', [str(directory), *sys.path]):
+            runner_spec.loader.exec_module(runner)
+        case = runner.Case.__new__(runner.Case)
+        case.args = SimpleNamespace(release='4.1.1')
+        old = '11111111-1111-4111-8111-111111111111'
+        current = '22222222-2222-4222-8222-222222222222'
+        next_boot = '33333333-3333-4333-8333-333333333333'
+        case.results = {'steps': {}, 'boot_ids': [old]}
+        with patch.object(case, 'step', return_value=(current + '\n').encode()) as read, \
+                patch.object(case, 'ssh', return_value=SimpleNamespace(returncode=0)) as trigger, \
+                patch.object(case, 'ready', return_value=next_boot) as ready, patch.object(case, 'save'):
+            self.assertEqual(case.reboot_candidate(), next_boot)
+            read.assert_called_once_with('before-real-reboot-boot-id', 'cat /proc/sys/kernel/random/boot_id')
+            trigger.assert_called_once()
+            ready.assert_called_once_with('4.1.1', previous=current)
+            self.assertEqual(case.results['steps']['real-reboot']['previous_boot_id'], current)
+        with patch.object(case, 'step', return_value=b'invalid boot output'), \
+                patch.object(case, 'ssh') as trigger, self.assertRaisesRegex(AssertionError, 'invalid current boot'):
+            case.reboot_candidate()
+        trigger.assert_not_called()
+
     def test_archive_member_is_copied_without_following_links_or_paths(self):
         archive = self.root / 'fixture.tar'
         with tarfile.open(archive, 'w') as stream:

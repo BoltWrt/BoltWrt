@@ -38,7 +38,7 @@ if mode=="prepare" then
     }) do
         local id,core,protocol,port,account=unpack(item)
         local options={type=core,protocol=protocol,port=port,enable="1",bind_local="1",
-            firewall_allow="0",remarks="正式版原生配置 " .. id,transport="raw"}
+            firewall_allow="0",accept_lan="1",remarks="正式版原生配置 " .. id,transport="raw"}
         if account then
             put("passwall2_server",account,"user",{username=account,uuid=uuid,password="fixture-native"})
             options.users={account}
@@ -80,7 +80,7 @@ if mode=="prepare" then
     -- The loopback DNS peer is part of this synthetic user's retained config.
     -- rc.local runs before PassWall2's S99 boot; no host DNS settings are used.
     local rc=read("/etc/rc.local")
-    local command="dnsmasq -k -C /dev/null --no-resolv --no-hosts --bind-interfaces --pid-file=/tmp/boltwrt-fixture-dns.pid --listen-address=127.0.0.1 --port=19553 --user=root --group=root --address=/fixture.boltwrt.example.com/93.184.215.14 >/tmp/boltwrt-fixture-dns.log 2>&1 </dev/null &\n"
+    local command="dnsmasq -k -C /dev/null --no-resolv --no-hosts --bind-interfaces --pid-file=/tmp/boltwrt-fixture-dns.pid --listen-address=127.0.0.1 --port=19553 --user=root --group=root --address=/fixture.boltwrt.example.com/93.184.215.14 --local=/fixture.boltwrt.example.com/ >/tmp/boltwrt-fixture-dns.log 2>&1 </dev/null &\n"
     local count;rc,count=rc:gsub("exit 0%s*$",command .. "exit 0\n");assert(count==1,"unexpected original rc.local")
     write("/etc/rc.local",rc)
     write("/usr/share/passwall2/domains_excluded","fixture-direct.boltwrt.invalid\n")
