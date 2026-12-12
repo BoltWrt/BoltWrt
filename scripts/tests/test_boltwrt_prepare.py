@@ -22,6 +22,11 @@ class PrepareTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_tracked_feed_defaults_match_the_product_source_lock(self):
+        product = Path(__file__).resolve().parents[2]
+        (self.root / "feeds.conf.default").write_bytes((product / "feeds.conf.default").read_bytes())
+        prepare.validate_feed_config(self.root, json.loads((product / "config/source-lock.json").read_text()))
+
     def test_go_compiler_must_match_the_unified_locked_baseline(self):
         base = self.root / "feeds/packages/lang/golang"
         (base / "golang1.27").mkdir(parents=True)
