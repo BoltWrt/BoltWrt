@@ -106,6 +106,21 @@ PATCHES = {
              "\n")],
     },
     "packages": {
+        # A CGI may reject a POST before consuming stdin. Keep its response
+        # when the child closes the request pipe instead of dropping it.
+        "net/uwsgi/Makefile": [
+            ("PKG_RELEASE:=1\n", "PKG_RELEASE:=2\n"),
+            ("PKG_BUILD_DEPENDS:=python3/host\n",
+             "PKG_BUILD_DEPENDS:=python3/host\n"
+             "PKG_FILE_DEPENDS += $(TOPDIR)/config/patches/uwsgi\n"),
+            ("define Build/Compile\n", """define Build/Prepare
+\t$(call Build/Prepare/Default)
+\ttest -s "$(TOPDIR)/config/patches/uwsgi/100-cgi-preserve-early-response.patch"
+\t$(call PatchDir,$(PKG_BUILD_DIR),$(TOPDIR)/config/patches/uwsgi,)
+endef
+
+define Build/Compile
+""")],
         # Build every Go payload with the same patched compiler. Explicit
         # golang1.27/host dependencies resolve to this same compiler instance.
         "lang/golang/golang-values.mk": [

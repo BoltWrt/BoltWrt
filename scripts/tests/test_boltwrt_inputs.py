@@ -23,6 +23,9 @@ class BuildInputTests(unittest.TestCase):
             (self.root / name).mkdir(parents=True)
         (self.root / '.gitignore').write_text('/logs\n/feeds\n/.config\n/bin\n/files\n/package/feeds\n')
         (self.root / 'config/source-lock.json').write_text('{}\n')
+        cgi_patch = self.root / inputs.UWSGI_CGI_PATCH
+        cgi_patch.parent.mkdir(parents=True)
+        cgi_patch.write_bytes((Path(__file__).resolve().parents[2] / inputs.UWSGI_CGI_PATCH).read_bytes())
         (self.root / '.config').write_text('CONFIG_FIXTURE=y\n')
         (self.root / 'scripts/boltwrt-tool.py').write_text('# checked tool\n')
         (self.root / 'feeds/example/patched').write_text('known patch\n')
@@ -66,6 +69,27 @@ class BuildInputTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     inputs.validate(self.root, 'x86-64')
                 path.write_bytes(original)
+
+    def test_required_cgi_patch_is_directly_bound_even_if_git_hides_a_change(self):
+        record = inputs.freeze(self.root, 'x86-64')
+        name = inputs.UWSGI_CGI_PATCH
+        self.assertEqual(record['input_sha256'][name], inputs.sha256(self.root / name))
+        self.git('update-index', '--assume-unchanged', name)
+        path = self.root / name
+        path.write_bytes(path.read_bytes() + b'changed patch\n')
+        self.assertEqual(self.git('status', '--porcelain'), b'')
+        with self.assertRaisesRegex(ValueError, 'changed since'):
+            inputs.check_snapshot(self.root, 'x86-64')
+
+    def test_required_cgi_patch_cannot_be_missing_or_a_symlink(self):
+        inputs.freeze(self.root, 'x86-64')
+        path = self.root / inputs.UWSGI_CGI_PATCH
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, 'not a regular file.*cgi-preserve'):
+            inputs.check_snapshot(self.root, 'x86-64')
+        path.symlink_to(self.root / 'config/source-lock.json')
+        with self.assertRaisesRegex(ValueError, 'not a regular file.*cgi-preserve'):
+            inputs.freeze(self.root, 'x86-64')
 
     def test_release_rejects_dirty_but_local_build_records_exact_diff(self):
         path = self.root / 'scripts/boltwrt-tool.py'
