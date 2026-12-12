@@ -41,7 +41,7 @@
     "BoltWrt": {
       "type": "src-git",
       "url": "https://github.com/BoltWrt/Packages.git",
-      "commit": "a41277754a574ab50b2c98f8bc042a07cb078d89",
+      "commit": "f7c8c0c1b36671307c829180a585766b56e685b0",
       "patch_manifest": "compat/openwrt-25.12.json"
     }
   },
