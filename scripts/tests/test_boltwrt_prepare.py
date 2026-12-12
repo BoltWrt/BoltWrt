@@ -4,6 +4,7 @@ import json
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -20,6 +21,11 @@ class PrepareTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_tracked_feed_defaults_match_the_product_source_lock(self):
+        product = Path(__file__).resolve().parents[2]
+        (self.root / "feeds.conf.default").write_bytes((product / "feeds.conf.default").read_bytes())
+        prepare.validate_feed_config(self.root, json.loads((product / "config/source-lock.json").read_text()))
 
     def test_go_compiler_must_match_the_unified_locked_baseline(self):
         base = self.root / "feeds/packages/lang/golang"
@@ -126,6 +132,50 @@ class PrepareTests(unittest.TestCase):
             prepare.exact_patch("different upstream", [("old", "new")], "fixture")
         with self.assertRaises(prepare.PrepareError):
             prepare.exact_patch("old old", [("old", "new")], "fixture")
+
+    def uwsgi_recipe(self):
+        # Only the three locked anchors are needed to exercise the real guard.
+        return ("PKG_NAME:=uwsgi\nPKG_VERSION:=2.0.30\nPKG_RELEASE:=1\n"
+                "PKG_BUILD_DEPENDS:=python3/host\n\ndefine Build/Compile\nendef\n")
+
+    def test_uwsgi_recipe_only_accepts_raw_or_complete_preparation(self):
+        repo = self.repo()
+        recipe = repo / 'net/uwsgi/Makefile'
+        recipe.parent.mkdir(parents=True)
+        recipe.write_text(self.uwsgi_recipe())
+        self.git(repo, 'add', 'net/uwsgi/Makefile')
+        self.git(repo, 'commit', '-qm', 'locked uwsgi recipe')
+        patches = {'net/uwsgi/Makefile': prepare.PATCHES['packages']['net/uwsgi/Makefile']}
+        expected = prepare.check_worktree(repo, patches)
+        recipe.write_bytes(expected['net/uwsgi/Makefile'])
+        self.assertEqual(prepare.check_worktree(repo, patches), expected)
+        recipe.write_bytes(recipe.read_bytes().replace(b'PKG_RELEASE:=2\n', b'PKG_RELEASE:=1\n'))
+        with self.assertRaisesRegex(prepare.PrepareError, 'neither locked'):
+            prepare.check_worktree(repo, patches)
+
+    def test_missing_uwsgi_patch_fails_before_patchdir_and_valid_file_reaches_it(self):
+        replacements = prepare.PATCHES['packages']['net/uwsgi/Makefile']
+        recipe = prepare.exact_patch(self.uwsgi_recipe(), replacements, 'net/uwsgi/Makefile')
+        marker = self.root / 'order'
+        prelude = (f'TOPDIR:={self.root}\nPKG_BUILD_DIR:={self.root}/source\n'
+                   'define Build/Prepare/Default\n'
+                   f'\t@printf "default\\n" >> "{marker}"\nendef\n'
+                   'define PatchDir\n'
+                   f'\t@printf "patchdir:%s\\n" "$(2)" >> "{marker}"\nendef\n')
+        makefile = self.root / 'uwsgi.mk'
+        makefile.write_text(prelude + recipe + '\n.PHONY: probe\nprobe:\n\t$(Build/Prepare)\n')
+        command = [shutil.which('gmake') or 'make', '-s', '-f', str(makefile), 'probe']
+        absent = subprocess.run(command, cwd=self.root, text=True, capture_output=True)
+        self.assertNotEqual(absent.returncode, 0)
+        self.assertTrue(marker.is_file(), absent.stderr)
+        self.assertEqual(marker.read_text(), 'default\n')
+        patch = self.root / 'config/patches/uwsgi/100-cgi-preserve-early-response.patch'
+        patch.parent.mkdir(parents=True)
+        patch.write_text('fixed source patch\n')
+        marker.unlink()
+        present = subprocess.run(command, cwd=self.root, text=True, capture_output=True)
+        self.assertEqual(present.returncode, 0, present.stderr)
+        self.assertEqual(marker.read_text(), f'default\npatchdir:{patch.parent}\n')
 
     def test_compatibility_manifest_is_bound_to_committed_gitlink(self):
         repo = self.repo()

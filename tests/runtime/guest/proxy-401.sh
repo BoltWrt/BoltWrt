@@ -4,7 +4,11 @@ set -eu
 umask 077
 case "${1:-}" in '') run_all=1;; --tls-pin-only) run_all=0;; *) echo 'usage: proxy-401.sh [--tls-pin-only]' >&2; exit 2;; esac
 [ "$(id -u)" = 0 ]
-[ -f /root/boltwrt-upgrade-fixture/legacy-400/passwall2_server ]
+case "${BOLTWRT_TEST_BASELINE_PROFILE:-legacy-400}" in
+    legacy-400) [ -f /root/boltwrt-upgrade-fixture/legacy-400/passwall2_server ];;
+    current-411) [ -f /root/boltwrt-upgrade-fixture/current-411/passwall2_server ];;
+    *) echo 'unknown source configuration profile' >&2; exit 2;;
+esac
 . /etc/openwrt_release
 [ "$DISTRIB_RELEASE" = "${BOLTWRT_TEST_RELEASE:-4.0.1}" ]
 directory=/tmp/boltwrt-401-generated

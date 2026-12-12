@@ -4,10 +4,13 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+import sys
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("software", Path(__file__).parents[1] / "boltwrt-software.py")
 software = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(software)
+with patch.object(sys, "path", [str(Path(spec.origin).parent), *sys.path]):
+    spec.loader.exec_module(software)
 
 
 class SoftwareTests(unittest.TestCase):

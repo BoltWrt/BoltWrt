@@ -22,9 +22,10 @@ class ProductVersionTests(unittest.TestCase):
         self.root_patch = patch.object(verify, 'ROOT', self.root)
         self.root_patch.start()
         self.addCleanup(self.root_patch.stop)
+        self.identity("4.0.0")
 
     def identity(self, locked, configured=None):
-        (self.root / 'config/source-lock.json').write_text(json.dumps({'version': locked}))
+        (self.root / 'config/source-lock.json').write_text(json.dumps({'version': locked, 'upstream': {'kernel': '6.12.112', 'gcc': '14.3.0', 'binutils': '2.44'}, 'toolchains': {'golang': '1.27.4'}}))
         (self.root / 'config/version.txt').write_text(
             f'CONFIG_VERSION_NUMBER="{configured if configured is not None else locked}"\n')
 

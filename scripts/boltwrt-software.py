@@ -9,17 +9,8 @@ import subprocess
 import tarfile
 import tempfile
 
-GO_PROGRAMS = {
-    "usr/bin/xray", "usr/bin/sing-box",
-    "usr/bin/geoview", "usr/bin/v2ray-plugin", "usr/bin/frpc",
-}
-VERSION_PACKAGES = {
-    "passwall2": ("luci-app-passwall2",),
-    "xray": ("xray-core",),
-    "argon": ("luci-theme-argon",),
-    "smartdns_luci": ("luci-app-smartdns",),
-    "shadowsocksr-libev": ("shadowsocksr-libev-ssr-local", "shadowsocksr-libev-ssr-redir"),
-}
+from boltwrt_product import TARGETS, GO_PROGRAMS, VERSION_PACKAGES
+from boltwrt_inputs import validate as validate_inputs
 
 
 def check_product_policy(archive):
@@ -176,7 +167,7 @@ def check_go_archive(archive, go, expected, architecture=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-root", type=Path)
-    parser.add_argument("--target", choices=("x86-64", "cmcc-rax3000m"))
+    parser.add_argument("--target", choices=TARGETS)
     parser.add_argument("--rootfs", type=Path)
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--policy", type=Path)
@@ -184,11 +175,13 @@ def main():
     parser.add_argument("--go-tool", type=Path)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    input_hash = None
     if args.build_root:
         root = args.build_root.resolve(strict=True)
         if not args.target:
             parser.error("--build-root requires --target")
-        folder = "x86/64" if args.target == "x86-64" else "mediatek/filogic"
+        _, input_hash = validate_inputs(root, args.target)
+        folder = TARGETS[args.target]["directory"]
         directory = root / "bin/targets" / folder
         def unique(pattern):
             matches = sorted(directory.glob(pattern))
@@ -213,16 +206,18 @@ def main():
     policy = json.loads(args.policy.read_text())
     baseline = json.loads(args.source_lock.read_text())["toolchains"]["golang"]
     packages = check_versions(args.manifest, policy)
-    architecture = {"x86-64": "amd64", "cmcc-rax3000m": "arm64"}.get(args.target)
+    architecture = TARGETS[args.target]["go_arch"] if args.target else None
     programs = check_go_archive(args.rootfs, args.go_tool, baseline, architecture)
     product_policy = check_product_policy(args.rootfs)
-    record = {"rootfs": args.rootfs.name, "rootfs_sha256": sha256(args.rootfs),
+    record = {"build_inputs_sha256": input_hash, "rootfs": args.rootfs.name, "rootfs_sha256": sha256(args.rootfs),
               "manifest_sha256": sha256(args.manifest),
               "policy_sha256": sha256(args.policy),
               "source_lock_sha256": sha256(args.source_lock),
               "go_baseline": baseline, "packages": packages, "go_programs": programs,
               "product_policy": product_policy,
               "scope": "actual packaged payload bytes and build information; no runtime acceptance"}
+    if args.build_root:
+        validate_inputs(root, args.target)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(record, indent=2) + "\n")
     print(f"Verified {len(packages)} software versions and {len(programs)} Go payloads ({baseline})")

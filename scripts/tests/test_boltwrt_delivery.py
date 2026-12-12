@@ -6,10 +6,13 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+import sys
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("delivery", Path(__file__).parents[1] / "boltwrt-delivery.py")
 delivery = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(delivery)
+with patch.object(sys, "path", [str(Path(spec.origin).parent), *sys.path]):
+    spec.loader.exec_module(delivery)
 
 
 class DeliveryTests(unittest.TestCase):
