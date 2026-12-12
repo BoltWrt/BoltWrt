@@ -12,6 +12,7 @@ RUN sed -i "s|http://ports.ubuntu.com|${APT_MIRROR}|g; s|http://archive.ubuntu.c
        unzip zip zlib1g-dev file wget curl ca-certificates cmake ninja-build \
        autoconf automake libtool pkg-config patch bzip2 xz-utils zstd cpio \
        time openssh-client jq lua5.1 libjson-c-dev liblua5.1-0-dev \
+       nodejs busybox util-linux \
        qemu-system-x86 qemu-system-arm qemu-user qemu-utils ovmf \
        device-tree-compiler e2fsprogs dosfstools mtools squashfs-tools \
     && if [ "$(dpkg --print-architecture)" = amd64 ]; then apt-get install -y --no-install-recommends gcc-multilib g++-multilib; fi \
