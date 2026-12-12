@@ -11,6 +11,8 @@ import subprocess
 from boltwrt_product import TARGETS
 from boltwrt_version import version_from_tag
 
+UWSGI_CGI_PATCH = 'config/patches/uwsgi/100-cgi-preserve-early-response.patch'
+
 
 def sha256(path):
     with Path(path).open('rb') as stream:
@@ -132,7 +134,7 @@ def snapshot(root, target, release_tag=''):
     feeds = feed_inputs(root, lock, prepared, bool(release_tag))
     providers = provider_inputs(root, prepared)
     overlay = overlay_inputs(root, bool(release_tag))
-    files = {'.config', 'config/source-lock.json', 'logs/prepare-sources.json'}
+    files = {'.config', 'config/source-lock.json', 'logs/prepare-sources.json', UWSGI_CGI_PATCH}
     files.update(str(path.relative_to(root)) for path in (root / 'scripts').glob('boltwrt*') if path.is_file())
     files.update(prepared.get('patched_files_sha256', {}))
     for name, expected in prepared.get('patched_files_sha256', {}).items():

@@ -1,0 +1,48 @@
+Subject: [PATCH] cgi: preserve early responses after the child closes stdin
+
+A CGI can reject an oversized request without reading its body. The parent
+must still parse that response when writing the request pipe reports EPIPE,
+or a waiting full pipe reports a closed reader through POLLERR. Keep other
+write failures and all existing response parsing, timeouts and child reaping.
+No request body is drained or parsed after the child closes its stdin.
+
+--- a/plugins/cgi/cgi_plugin.c
++++ b/plugins/cgi/cgi_plugin.c
+@@ -644,6 +644,26 @@
+ 	return ret;
+ }
+ 
++/* A closed CGI stdin does not invalidate an already produced response. */
++static int uwsgi_cgi_post_pipe_closed(int fd, int write_errno) {
++	int closed = write_errno == EPIPE;
++
++	if (!closed && (write_errno == EAGAIN || write_errno == EWOULDBLOCK)) {
++		struct pollfd pfd;
++		pfd.fd = fd;
++		pfd.events = POLLOUT;
++		pfd.revents = 0;
++
++		/* A full pipe may wake its write waiter with POLLERR, leaving
++		 * EAGAIN unchanged instead of issuing a write that returns EPIPE. */
++		int ready = poll(&pfd, 1, 0);
++		closed = ready > 0 && (pfd.revents & POLLERR) && !(pfd.revents & POLLNVAL);
++	}
++
++	errno = write_errno;
++	return closed;
++}
++
+ static int uwsgi_cgi_run(struct wsgi_request *wsgi_req, char *docroot, size_t docroot_len, char *full_path, char *helper, char *path_info, char *script_name, int is_a_file, int discard_base) {
+ 
+ 	int cgi_pipe[2];
+@@ -702,7 +722,9 @@
+                 	if (buf == uwsgi.empty) break;
+                 	// write data to the node
+                 	if (uwsgi_write_true_nb(post_pipe[1], buf, rlen, uc.timeout)) {
+-				goto clear2;
++				if (!uwsgi_cgi_post_pipe_closed(post_pipe[1], errno))
++					goto clear2;
++				break;
+                 	}
+                 	remains -= rlen;
+         	}
