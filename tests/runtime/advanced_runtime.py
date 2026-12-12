@@ -33,6 +33,12 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def backup_error(result, *messages):
+    assert result.get("status") == "error", "invalid backup request was accepted"
+    assert result.get("message") in messages, "unexpected backup rejection: " + repr(result)
+    return result["message"]
+
+
 def archive(entries):
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w", format=tarfile.USTAR_FORMAT) as tf:
@@ -135,6 +141,17 @@ class Advanced:
     def state(self, label):
         return self.command(label, "/etc/init.d/passwall2 status").decode().strip()
 
+    def backup_live_state(self, label):
+        semantic = self.snapshot(label + "-semantic")
+        output = self.command(label + "-files-sha256", "sha256sum " + " ".join("/" + name for name in NAMES))
+        hashes = {}
+        for line in output.decode().splitlines():
+            value, name = line.split(None, 1)
+            assert re.fullmatch("[0-9a-f]{64}", value) and name.startswith("/")
+            hashes[name[1:]] = value
+        assert set(hashes) == set(NAMES), "incomplete backup source hashes"
+        return {"semantic": semantic, "files_sha256": hashes, "service_status": self.state(label + "-service")}
+
     def settled(self, label, stopped=False):
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
@@ -217,7 +234,7 @@ class Advanced:
         (self.output / "original-private-configs.tar.gz").write_bytes(saved.stdout)
         self.command("prepare-local-peers", "/etc/init.d/passwall2 stop\n/etc/init.d/passwall2_server stop\n" +
                      "lua /tmp/advanced-state.lua configure\n" +
-                     "dnsmasq -k -C /dev/null --no-resolv --no-hosts --bind-interfaces --listen-address=127.0.0.1 --port=20153 --user=root --group=root --log-queries --log-facility=- --address=/bwa.invalid/198.18.0.44 > " + self.remote + "/upstream-dns.log 2>&1 & echo $! > " + self.remote + "/dns.pid\n" +
+                     "dnsmasq -k -C /dev/null --no-resolv --no-hosts --bind-interfaces --listen-address=127.0.0.1 --port=20153 --user=root --group=root --log-queries --log-facility=- --address=/bwa.boltwrt.example.com/198.18.0.44 > " + self.remote + "/upstream-dns.log 2>&1 & echo $! > " + self.remote + "/dns.pid\n" +
                      "lua /tmp/advanced-peer.lua " + self.remote + "/http-requests.log > " + self.remote + "/http.log 2>&1 & echo $! > " + self.remote + "/http.pid\n" +
                      "cat > " + self.remote + "/socks.json <<'JSON'\n" + json.dumps({"log": {"loglevel": "debug"}, "inbounds": [{"listen": "127.0.0.1", "port": 19810, "protocol": "socks", "settings": {"auth": "noauth", "udp": True}}], "outbounds": [{"protocol": "freedom"}]}) + "\nJSON\n" +
                      "xray run -config " + self.remote + "/socks.json > " + self.remote + "/socks.log 2>&1 & echo $! > " + self.remote + "/socks.pid\n" +
@@ -259,21 +276,44 @@ class Advanced:
             "contents-limit": archive([(NAMES[0], b"A" * (21 * 1024 * 1024), None)]),
             "expanded-limit": archive([(NAMES[0], b"A" * (25 * 1024 * 1024), None)]),
         }
+        invalid_messages = {
+            "invalid-gzip": ("Invalid or oversized compressed backup",),
+            "truncated-gzip": ("Invalid or oversized compressed backup",),
+            "traversal": ("Unsupported backup entry",),
+            "absolute": ("Unsafe backup path",),
+            "unknown": ("Unsupported backup entry",),
+            "duplicate": ("Duplicate backup entry",),
+            "symlink": ("Unsupported backup entry",),
+            "hardlink": ("Unsupported backup entry",),
+            "invalid-uci": ("Invalid UCI configuration in backup",),
+            "contents-limit": ("Backup contents are too large",),
+            # The shell's 512/1024-byte ulimit blocks determine which of these
+            # two real guards rejects the 25 MiB expansion first.
+            "expanded-limit": ("Invalid or oversized compressed backup", "Expanded backup is too large"),
+        }
+        invalid_errors = {}
         state = self.state("before-invalid-archives")
         for label, bad in invalid.items():
             result = self.restore(label, bad, session, accepted=False)
-            assert result["status"] == "error"
+            invalid_errors[label] = backup_error(result, *invalid_messages[label])
             assert self.snapshot(label + "-unchanged") == stable
             assert self.state(label + "-request-unchanged") == state
         assert self.command("archive-outside-after", "sha256sum /tmp/bwa-guard /etc/shadow /etc/config/network") == sentinels
         self.flow("after-invalid-flow")
-        self.check("backup-invalid-archive-matrix", cases=list(invalid))
+        self.check("backup-invalid-archive-matrix", cases=list(invalid), errors=invalid_errors)
+        # Retain the original request: its invalid count precedes the size guard.
         rejected = self.chunk("upload-size-limit", data, 0, session, count=161, size=10 * 1024 * 1024 + 1)
-        assert rejected["status"] == "error"
+        backup_error(rejected, "Invalid chunk count")
+        rejected = self.chunk("upload-total-size-limit", data, 0, session, count=160, size=10 * 1024 * 1024 + 1)
+        backup_error(rejected, "Invalid backup size")
+        rejected = self.chunk("upload-inconsistent-size", data, 0, session, count=2)
+        backup_error(rejected, "Inconsistent upload size")
         rejected = self.chunk("upload-invalid-id", data, 0, session, "invalid")
-        assert rejected["status"] == "error"
+        backup_error(rejected, "Invalid upload ID")
+        # A single-chunk archive's index 1 is out of range. The valid nonzero
+        # first-index case below uses the actual three-chunk BusyBox export.
         rejected = self.chunk("upload-does-not-start-at-zero", data, 1, session)
-        assert rejected["status"] == "error"
+        backup_error(rejected, "Inconsistent upload size")
         self.command("mutate-single", "uci set passwall2.bwa_socks.remarks='changed synthetic configuration'\nuci set passwall2_server.@global[0].bwa_marker='changed-server'\nuci commit passwall2\nuci commit passwall2_server\nprintf 'changed.invalid\\n' > /usr/share/passwall2/domains_excluded")
         self.restore("candidate-single-restore", data, session, running=True)
         self.settled("single-restore-settled")
@@ -299,31 +339,65 @@ class Advanced:
         self.flow("foreign-ownership-restored-flow")
         self.check("backup-uploaded-six-dns-runtime-fields-not-adopted")
         # A real BusyBox export with incompressible valid domain labels crosses
-        # the 64 KiB boundary, without relying on a synthetic tar success fixture.
-        domains = b"".join((secrets.token_hex(24) + ".bwa.invalid\n").encode() for _ in range(4000))
+        # two 64 KiB boundaries, without relying on a synthetic tar success fixture.
+        domains = b"".join((secrets.token_hex(24) + ".bwa.invalid\n").encode() for _ in range(6000))
         self.command("set-multipart-domains", "cat > /usr/share/passwall2/domains_excluded", payload=domains)
         multi = self.export("candidate-multipart-export", session)
-        assert CHUNK < len(multi) < 3 * CHUNK
-        expected = self.snapshot("multipart-expected")
+        assert 2 * CHUNK < len(multi) < 3 * CHUNK, "BusyBox export must contain exactly three chunks"
+        exported = self.backup_live_state("multipart-expected")
+        expected = exported["semantic"]
         self.multipart_expected = expected
-        before = self.state("multipart-before-first")
+        assert contents(multi)[NAMES[2]] == domains
+        # Only synthetic remarks/marker/domains change. Native UCI commits do
+        # not queue a service reload or alter the live peer's credentials.
+        marker = "bwa-pending-" + secrets.token_hex(8)
+        self.command("mutate-multipart-live", "uci set passwall2.bwa_socks.remarks=" + shlex.quote(marker + " client") +
+                     "\nuci set passwall2_server.@global[0].bwa_marker=" + shlex.quote(marker + " server") +
+                     "\nuci commit passwall2\nuci commit passwall2_server\nprintf '%s\\n' " + shlex.quote(marker + ".invalid") +
+                     " > /usr/share/passwall2/domains_excluded")
+        before = self.backup_live_state("multipart-pending-before-upload")
+        for name, semantic_name in zip(NAMES, ("passwall2", "passwall2_server", "domains_excluded")):
+            assert before["semantic"][semantic_name] != expected[semantic_name], "live backup source did not differ: " + name
+            assert before["files_sha256"][name] != exported["files_sha256"][name]
+        assert before["service_status"] == exported["service_status"], "native fixture commits queued a service action"
+        self.flow("multipart-pending-before-upload-flow")
+
+        def unchanged(label):
+            self.flow(label + "-flow")
+            assert self.backup_live_state(label) == before, "upload changed live configuration or service before its final chunk"
+
+        rejected = self.chunk("multipart-new-upload-not-zero", multi, 1, session)
+        backup_error(rejected, "Upload must start with the first chunk")
         first = self.chunk("multipart-first", multi, 0, session)
         assert first["status"] == "success" and first["complete"] is False and first["next_chunk"] == 1
         upload_id = first["upload_id"]
-        assert self.snapshot("multipart-before-final-config") == expected
-        assert self.state("multipart-before-final-service") == before
-        self.flow("multipart-before-final-flow")
-        assert self.chunk("multipart-duplicate", multi, 0, session, upload_id)["status"] == "error"
-        assert self.chunk("multipart-other-session", multi, 1, other, upload_id)["status"] == "error"
-        assert self.chunk("multipart-wrong-order", multi, 2, session, upload_id, count=3)["status"] == "error"
-        for index in range(1, math.ceil(len(multi) / CHUNK)):
+        unchanged("multipart-after-chunk-0")
+        unchanged_chunks = [0]
+        backup_error(self.chunk("multipart-duplicate", multi, 0, session, upload_id), "Unexpected upload chunk")
+        backup_error(self.chunk("multipart-other-session", multi, 1, other, upload_id), "Upload belongs to another session")
+        backup_error(self.chunk("multipart-wrong-metadata", multi, 1, session, upload_id, count=4), "Inconsistent upload size")
+        # Same ID, real count/size, and the valid final chunk's bytes: this must
+        # reach the transaction's next-index guard rather than size validation.
+        backup_error(self.chunk("multipart-wrong-order", multi, 2, session, upload_id), "Unexpected upload chunk")
+        unchanged("multipart-after-rejected-chunks")
+        count = math.ceil(len(multi) / CHUNK)
+        for index in range(1, count):
             result = self.chunk("multipart-next-" + str(index), multi, index, session, upload_id)
-            assert result["status"] == "success" and result["complete"] is (index + 1 == math.ceil(len(multi) / CHUNK))
+            final = index + 1 == count
+            assert result["status"] == "success" and result["upload_id"] == upload_id and result["complete"] is final
+            if not final:
+                assert result["next_chunk"] == index + 1
+                unchanged("multipart-after-chunk-" + str(index))
+                unchanged_chunks.append(index)
         assert result.get("resume_client") is True
         self.settled("multipart-settled")
-        assert self.snapshot("multipart-semantic") == expected
+        restored = self.backup_live_state("multipart-restored")
+        assert restored["semantic"] == expected
         self.flow("multipart-restored-flow")
-        self.check("backup-real-64k-multipart-session-order-final-only", chunks=math.ceil(len(multi) / CHUNK), bytes=len(multi))
+        self.check("backup-real-64k-multipart-session-order-final-only", chunks=count, bytes=len(multi),
+                   exported_files_sha256=exported["files_sha256"], pending_files_sha256=before["files_sha256"],
+                   restored_files_sha256=restored["files_sha256"], pending_service_status=before["service_status"],
+                   unchanged_after_chunks=unchanged_chunks)
         # A bind-mounted destination is still a regular file at preflight, but
         # Linux rejects rename with EBUSY after the client file was replaced.
         self.command("bind-server-for-rename-failure", "mount -o bind /etc/config/passwall2_server /etc/config/passwall2_server")
@@ -376,13 +450,13 @@ class Advanced:
                      "uci set smartdns.@smartdns[0].enabled='1'\nuci set smartdns.@smartdns[0].port='6053'\n" +
                      "uci set smartdns.@smartdns[0].auto_set_dnsmasq='1'\nuci set smartdns.@smartdns[0].speed_check_mode='none'\n" +
                      "uci set smartdns.@smartdns[0].dualstack_ip_selection='0'\nuci commit smartdns\n" +
-                     "printf '\\naddress /bwa.invalid/198.18.0.44\\n' >> /etc/smartdns/custom.conf\n" +
+                     "printf '\\naddress /bwa.boltwrt.example.com/198.18.0.44\\n' >> /etc/smartdns/custom.conf\n" +
                      "/etc/init.d/smartdns restart\nsleep 2\npidof smartdns\nuci -q get dhcp.@dnsmasq[0].server\nlua /tmp/advanced-state.lua dns 6053\nlua /tmp/advanced-state.lua dns 53\n" +
                      "sha256sum /www/luci-static/resources/view/smartdns/smartdns.js /usr/lib/lua/luci/passwall2/backup.lua\n" +
                      "find /usr/lib/lua/luci/i18n -maxdepth 1 -name 'smartdns.*.lmo' -exec sha256sum {} \\;\n", timeout=240)
         config = {"case": str(self.case.args.case), "evidence": str(self.case.args.evidence),
                   "certificate_sha256": self.case.results["served_certificate_sha256"],
-                  "expected_dns_address": "198.18.0.44", "dns_name": "bwa.invalid", "remote": self.remote,
+                  "expected_dns_address": "198.18.0.44", "dns_name": "bwa.boltwrt.example.com", "remote": self.remote,
                   "backup_upload_fixture": str(self.output / "candidate-multipart-export.tar.gz")}
         served = self.command("installed-smartdns-js", "cat /www/luci-static/resources/view/smartdns/smartdns.js")
         assert b"Unable to query service status" in served and b"res[1] && res[1].servers" in served
@@ -427,25 +501,37 @@ class Advanced:
         assert trigger.returncode in (0, 255)
         current = self.case.ready(self.case.args.release, previous=previous)
         assert current != previous
+        # Preserve the natural boot's processes, queue and logs before any
+        # fixture peer is relaunched or any explicit firmware service action.
+        self.case.capture_runtime("backup-restored-natural-boot")
+        capture_case = getattr(self.case, "parent", self.case)
+        capture_name = "backup-restored-natural-boot-native-runtime.tar.gz"
+        natural_capture = {"path": str(capture_case.args.evidence / capture_name),
+                           **capture_case.results["private_runtime_evidence"][capture_name]}
         for name in ("advanced-state.lua", "advanced-peer.lua"):
             self.case.upload(HERE / "guest" / name, "/tmp/" + name)
         assert self.snapshot("restored-configuration-after-real-reboot") == self.multipart_expected
+        natural_status = self.settled("backup-reboot-natural-service-settled")
+        self.command("backup-reboot-natural-core", "busybox pgrep -af '^/tmp/etc/passwall2/bin/xray([[:space:]]|$)'\n" +
+                     "cat /var/lock/passwall2.request\ncat /var/lock/passwall2.result\n")
         # Test peers are volatile processes. Start them again after proving the
         # restored UCI/credentials/domains survived boot; they are not firmware
         # services and must never be installed as persistent startup hooks.
-        self.command("restart-volatile-local-peers", "dnsmasq -k -C /dev/null --no-resolv --no-hosts --bind-interfaces --listen-address=127.0.0.1 --port=20153 --user=root --group=root --log-queries --log-facility=- --address=/bwa.invalid/198.18.0.44 > " + self.remote + "/upstream-dns-reboot.log 2>&1 & echo $! > " + self.remote + "/dns.pid\n" +
+        self.command("restart-volatile-local-peers", "dnsmasq -k -C /dev/null --no-resolv --no-hosts --bind-interfaces --listen-address=127.0.0.1 --port=20153 --user=root --group=root --log-queries --log-facility=- --address=/bwa.boltwrt.example.com/198.18.0.44 > " + self.remote + "/upstream-dns-reboot.log 2>&1 & echo $! > " + self.remote + "/dns.pid\n" +
                      "lua /tmp/advanced-peer.lua " + self.remote + "/http-requests.log > " + self.remote + "/http-reboot.log 2>&1 & echo $! > " + self.remote + "/http.pid\n" +
                      "xray run -config " + self.remote + "/socks.json > " + self.remote + "/socks-reboot.log 2>&1 & echo $! > " + self.remote + "/socks.pid\n" +
-                     "sleep 2\n/etc/init.d/passwall2 restart\n", timeout=240)
-        self.settled("backup-reboot-service-settled")
+                     "sleep 2\n", timeout=240)
+        assert self.state("backup-reboot-after-peer-start-service") == natural_status
         self.flow("restored-backup-after-real-reboot-flow")
-        self.check("backup-restored-uci-credentials-domains-and-flow-after-real-reboot", boot_ids=[previous, current])
+        self.check("backup-restored-uci-credentials-domains-and-flow-after-real-reboot", boot_ids=[previous, current],
+                   natural_service_status=natural_status, natural_runtime_capture=natural_capture,
+                   explicit_client_service_action_before_flow=False)
 
     def cleanup(self):
         if not self.original_saved:
             return
         ids = " ".join("/tmp/passwall2-backups/" + value for value in sorted(self.upload_ids))
-        self.command("restore-original-test-fixture", "/etc/init.d/passwall2 stop\n/etc/init.d/smartdns stop\n" +
+        self.command("restore-original-test-fixture", "/etc/init.d/passwall2 stop\n/etc/init.d/passwall2_server stop\n/etc/init.d/smartdns stop\n" +
                      "for f in " + self.remote + "/*.pid; do [ ! -f \"$f\" ] || kill \"$(cat \"$f\")\" 2>/dev/null || true; done\n" +
                      "for p in etc/config/passwall2 etc/config/passwall2_server etc/config/dhcp etc/config/smartdns usr/share/passwall2/domains_excluded etc/smartdns/custom.conf; do cp -p " + self.remote + "/original/\"$p\" /\"$p\"; done\n" +
                      ("rm -rf -- " + ids + "\n" if ids else "") +

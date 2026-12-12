@@ -29,7 +29,9 @@ local function snapshot(root)
  print(json.stringify(result))
 end
 local function dns(port)
- local question="\066\087\001\000\000\001\000\000\000\000\000\000\003bwa\007invalid\000\000\001\000\001"
+ local labels={}
+ for label in ("bwa.boltwrt.example.com"):gmatch("[^.]+") do labels[#labels+1]=string.char(#label)..label end
+ local question="\066\087\001\000\000\001\000\000\000\000\000\000"..table.concat(labels).."\000\000\001\000\001"
  local sock=assert(nixio.socket("inet","dgram"))
  assert(sock:setopt("socket","rcvtimeo",5));assert(sock:connect("127.0.0.1",tonumber(port)))
  assert(sock:send(question)==#question);local reply=sock:recv(4096);sock:close()
@@ -39,8 +41,9 @@ local function dns(port)
 end
 local function configure()
  local c=require("uci").cursor()
- assert(c:section("passwall2","nodes","bwa_socks",{type="Xray",protocol="socks",address="127.0.0.1",port="19810",
-  remarks="验收 备注 '单引号' \"双引号\"\n下一行"}))
+ assert(c:set("passwall2","bwa_socks","nodes"))
+ for key,value in pairs({type="Xray",protocol="socks",address="127.0.0.1",port="19810",
+  remarks="验收 备注 '单引号' \"双引号\"\n下一行"}) do assert(c:set("passwall2","bwa_socks",key,value)) end
  c:foreach("passwall2","global",function(s)
   for k,v in pairs({enabled="1",node="bwa_socks",node_socks_port="19088",localhost_proxy="1",client_proxy="1",
    socks_enabled="0",acl_enable="0",dns_redirect="0",direct_dns_protocol="udp",direct_dns="127.0.0.1:20153",

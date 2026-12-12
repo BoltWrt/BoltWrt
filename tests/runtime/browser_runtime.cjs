@@ -46,6 +46,46 @@ function target(call, kind) {
     : call.params[1] === 'uci' && call.params[2] === 'get' && call.params[3]?.config === 'dhcp';
 }
 
+// Run in the real page. Delay entry into the real DHCP loader, so service RPC
+// responses can complete even when LuCI would normally batch both requests.
+// No DHCP value is replaced: releasing the gate calls the original loader.
+async function installDhcpGate() {
+  const uci = await L.require('uci');
+  if (window.__bwaDhcpGate) throw new Error('DHCP delay gate already installed');
+  const original = uci.load;
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  const state = {armed_at_ms: Date.now(), released_at_ms: null, pending: 0, events: []};
+  const wrapped = function(...configs) {
+    if (!configs.includes('dhcp')) return original.apply(this, configs);
+    const event = {triggered_at_ms: Date.now(), dispatched_at_ms: null, completed_at_ms: null};
+    state.events.push(event); state.pending++;
+    return wait.then(() => {
+      event.dispatched_at_ms = Date.now();
+      return original.apply(this, configs);
+    }).then(value => {
+      event.completed_at_ms = Date.now();
+      event.servers = uci.get_first('dhcp', 'dnsmasq', 'server');
+      state.pending--; return value;
+    }, error => {
+      event.completed_at_ms = Date.now(); event.error = String(error);
+      state.pending--; throw error;
+    });
+  };
+  state.snapshot = () => ({armed_at_ms: state.armed_at_ms, released_at_ms: state.released_at_ms,
+    pending: state.pending, loader_restored: uci.load === original,
+    events: state.events.map(event => ({...event}))});
+  state.restore = () => {
+    if (uci.load === wrapped) uci.load = original;
+    if (state.released_at_ms === null) { state.released_at_ms = Date.now(); release(); }
+    return state.snapshot();
+  };
+  uci.load = wrapped;
+  window.__bwaDhcpGate = state;
+  document.querySelector('#service_status').innerText = 'AWAITING_CURRENT_DHCP_SNAPSHOT';
+  return state.snapshot();
+}
+
 async function main() {
   const [input, output] = process.argv.slice(2);
   assert(input && output, 'provide browser-input.json and a new private output directory');
@@ -62,9 +102,9 @@ async function main() {
     checks: [], rpc: [], page_errors: [], interception_errors: []};
   let phase = 'certificate';
   let browser, profile, client, page;
-  let failure = null, holdDhcp = false;
-  const held = [];
+  let failure = null;
   let serviceReplies = 0;
+  const deliveredServices = [];
   const backupReplies = [];
   const save = () => fs.writeFile(path.join(output, 'result.json'), JSON.stringify(result, null, 2) + '\n');
   const statusText = () => page.$eval('#service_status', element => element.innerText.trim());
@@ -102,6 +142,19 @@ async function main() {
     page = await browser.newPage();
     page.setDefaultTimeout(60000);
     page.on('pageerror', error => result.page_errors.push({phase, error: String(error)}));
+    page.on('requestfinished', async request => {
+      const service = calls({postData: request.postData()}).filter(call => target(call, 'service'));
+      if (!service.length) return;
+      try {
+        const response = request.response();
+        assert(response && response.status() === 200);
+        const body = await response.json();
+        const ids = new Set(service.map(call => call.id));
+        const replies = (Array.isArray(body) ? body : [body]).filter(reply => ids.has(reply.id));
+        assert.equal(replies.length, ids.size, 'finished response omitted a requested service reply');
+        deliveredServices.push({phase, at_ms: Date.now(), ids: [...ids], replies});
+      } catch (error) { result.interception_errors.push({phase, error: String(error)}); }
+    });
     page.on('response', async response => {
       if (response.url() === base + '/cgi-bin/luci/admin/services/passwall2/restore_backup') {
         try { backupReplies.push({status: response.status(), result: await response.json()}); }
@@ -125,12 +178,13 @@ async function main() {
         const rpc = calls(event.request);
         const service = rpc.filter(call => target(call, 'service'));
         const dhcp = rpc.filter(call => target(call, 'dhcp'));
-        if (service.length) serviceReplies++;
+        let observation;
         if (rpc.length && (service.length || dhcp.length)) {
-          result.rpc.push({phase, service: service.length, dhcp: dhcp.length,
-            injected_error: failure, held_dhcp: holdDhcp && dhcp.length > 0, at_ms: Date.now()});
+          observation = {phase, service: service.length, dhcp: dhcp.length,
+            service_ids: service.map(call => call.id), injected_error: failure,
+            at_ms: Date.now(), continued_at_ms: null};
+          result.rpc.push(observation);
         }
-        if (holdDhcp && dhcp.length) await new Promise(resolve => held.push(resolve));
         const selected = failure && rpc.filter(call => target(call, failure));
         if (selected && selected.length && event.responseStatusCode === 200) {
           const encoded = await client.send('Fetch.getResponseBody', {requestId: event.requestId});
@@ -151,6 +205,8 @@ async function main() {
         } else {
           await client.send('Fetch.continueRequest', {requestId: event.requestId});
         }
+        if (observation) observation.continued_at_ms = Date.now();
+        if (service.length) serviceReplies++;
       } catch (error) {
         result.interception_errors.push({phase, error: String(error)});
         await client.send('Fetch.continueRequest', {requestId: event.requestId}).catch(() => {});
@@ -227,20 +283,49 @@ async function main() {
     phase = 'dhcp-current-snapshot-delay';
     const original = await exec('/sbin/uci', ['-q', 'get', 'dhcp.@dnsmasq[0].server']);
     assert(original.stdout.includes('127.0.0.1#6053'), 'real dnsmasq is not forwarding to SmartDNS');
-    // Change the real UCI state while the view retains its previous successful
-    // snapshot, then hold the next DHCP response. Rendering must wait for it.
+    // Finish the previous polling round before arming the next one. Blocking
+    // the real loader keeps DHCP out of the service request's HTTP batch.
+    await page.waitForNetworkIdle({idleTime: 300, timeout: 30000});
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const beforeReplies = serviceReplies;
+    const beforeDelivered = deliveredServices.length;
+    await page.evaluate(installDhcpGate);
     await exec('/sbin/uci', ['set', 'dhcp.@dnsmasq[0].server=127.0.0.1#20153']);
     await exec('/sbin/uci', ['commit', 'dhcp']);
-    const beforeReplies = serviceReplies;
-    holdDhcp = true;
-    await page.$eval('#service_status', element => { element.innerText = 'AWAITING_CURRENT_DHCP_SNAPSHOT'; });
     const deadline = Date.now() + 30000;
-    while ((!held.length || serviceReplies <= beforeReplies) && Date.now() < deadline) await sleep(50);
-    assert(held.length > 0 && serviceReplies > beforeReplies, 'did not observe independent real service and DHCP requests');
+    let heldState, delivered, continued;
+    while (Date.now() < deadline) {
+      heldState = await page.evaluate(() => window.__bwaDhcpGate.snapshot());
+      const triggered = heldState.events[0]?.triggered_at_ms;
+      delivered = deliveredServices.slice(beforeDelivered).find(item => triggered && item.phase === phase && item.at_ms >= triggered
+        && item.replies.every(reply => !reply.error && reply.result?.[0] === 0
+          && reply.result[1]?.smartdns?.instances?.smartdns?.running === true));
+      continued = delivered && result.rpc.find(item => item.phase === phase && item.continued_at_ms !== null
+        && item.service_ids.some(id => delivered.ids.includes(id)) && item.dhcp === 0);
+      if (heldState.pending > 0 && serviceReplies > beforeReplies && delivered && continued) break;
+      await sleep(50);
+    }
+    assert(heldState.pending > 0 && delivered && continued,
+      'real service response did not finish independently while the DHCP loader was pending');
+    assert(heldState.events.every(event => event.dispatched_at_ms === null && event.completed_at_ms === null));
+    assert(!result.rpc.some(item => item.at_ms >= heldState.armed_at_ms && item.dhcp > 0),
+      'DHCP request entered the service HTTP batch before the delay was released');
+    // requestfinished and parsed real service data establish delivery. Give
+    // its promise callbacks and paint a chance to reveal an early render.
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await sleep(700);
     assert.equal(await statusText(), 'AWAITING_CURRENT_DHCP_SNAPSHOT', 'page rendered before the current DHCP snapshot finished');
-    holdDhcp = false; held.splice(0).forEach(resolve => resolve());
+    result.dhcp_delay = {held: heldState, delivered_service: delivered, continued_service_rpc: continued};
+    await page.evaluate(() => window.__bwaDhcpGate.restore());
     await statusWhen(text => running(text) && forwardingError.test(text));
+    await page.waitForFunction(() => window.__bwaDhcpGate.pending === 0, {timeout: 30000});
+    result.dhcp_delay.completed = await page.evaluate(() => window.__bwaDhcpGate.snapshot());
+    const completed = result.dhcp_delay.completed;
+    assert.equal(completed.loader_restored, true, 'original DHCP loader was not restored');
+    assert(completed.events.every(event => event.dispatched_at_ms >= completed.released_at_ms
+      && event.completed_at_ms >= event.dispatched_at_ms && !event.error));
+    assert(completed.events.some(event => (Array.isArray(event.servers) ? event.servers : [event.servers]).includes('127.0.0.1#20153')),
+      'released native DHCP load did not return the current real UCI state');
     // Preserve the original list, including user-owned domain upstreams.
     await exec('/sbin/uci', ['delete', 'dhcp.@dnsmasq[0].server']);
     for (const value of original.stdout.trim().split(/\s+/)) await exec('/sbin/uci', ['add_list', 'dhcp.@dnsmasq[0].server=' + value]);
@@ -280,7 +365,18 @@ async function main() {
     if (page) await page.screenshot({path: path.join(output, 'first-failure.png'), fullPage: true}).catch(() => {});
     console.error('SmartDNS browser failed at ' + phase + ': ' + error.name);
   } finally {
-    failure = null; holdDhcp = false; held.splice(0).forEach(resolve => resolve());
+    failure = null;
+    if (page) {
+      try {
+        result.dhcp_delay_cleanup = await page.evaluate(() => {
+          if (!window.__bwaDhcpGate) return null;
+          const state = window.__bwaDhcpGate.restore(); delete window.__bwaDhcpGate; return state;
+        });
+        if (result.dhcp_delay_cleanup) assert.equal(result.dhcp_delay_cleanup.loader_restored, true);
+      } catch (error) {
+        result.status = 'failed'; result.cleanup_error = String(error); process.exitCode = 1;
+      }
+    }
     if (client) await client.send('Fetch.disable').catch(() => {});
     if (browser) await browser.close();
     if (profile) await fs.rm(profile, {recursive: true, force: true});
