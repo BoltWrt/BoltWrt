@@ -23,5 +23,17 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Prepare Lua and BusyBox for runtime fixture tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lua5.1
+
+          # The runner's busybox-static ash prefers its built-in logread over the fixture on PATH.
+          tools_dir=$(mktemp -d "$RUNNER_TEMP/boltwrt-tools.XXXXXX")
+          cd "$tools_dir"
+          apt-get download busybox
+          dpkg-deb --extract busybox_*.deb .
+          test -x "$tools_dir/usr/bin/busybox"
+          echo "$tools_dir/usr/bin" >> "$GITHUB_PATH"
       - name: Run all mandatory source checks including APK signature fixtures
         run: python3 scripts/boltwrt-tests.py
