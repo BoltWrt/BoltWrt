@@ -265,7 +265,9 @@ grep -A 5 'Name:[[:space:]]*fixture\\.boltwrt\\.example\\.com' /tmp/boltwrt-pres
     def prepare_fixture(self, release):
         for name in ("prepare-312-fixture.sh", self.fixture):
             self.upload(GUEST / name, "/tmp/" + name)
-        self.step("prepare-common-original", f"sh /tmp/prepare-312-fixture.sh {self.args.intent} {release}")
+        mode = "baseline" if self.args.upgrade_image else "candidate"
+        self.step("prepare-common-original", shlex.join([
+            "sh", "/tmp/prepare-312-fixture.sh", self.args.intent, release, mode]))
         self.step("prepare-passwall-original", "umask 077; BOLTWRT_TEST_PREPARE_RELEASE=" +
                   shlex.quote(release) + " lua /tmp/" + self.fixture + " prepare")
         if self.args.fixture_profile == "current-411":
