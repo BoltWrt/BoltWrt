@@ -25,6 +25,95 @@ def runner_module():
     return module
 
 
+class FixturePreparationTests(unittest.TestCase):
+    """Execute the guest's real version, identity and package database guards."""
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='boltwrt-prepare-')
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.release = self.root / 'release'
+        self.apk_database, self.opkg_database = self.root / 'apk-installed', self.root / 'opkg-status'
+        self.apk_database.touch()
+        self.opkg_database.touch()
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
+        for name in ('apk', 'opkg'):
+            executable = self.bin / name
+            executable.write_text('#!/bin/sh\nexit 0\n')
+            executable.chmod(0o755)
+        busybox = shutil.which('busybox')
+        self.shell = [busybox, 'ash'] if busybox else ['/bin/sh']
+        source = (RUNTIME / 'guest/prepare-312-fixture.sh').read_text()
+        fail = next(line for line in source.splitlines() if line.startswith('fail() {'))
+        arguments = source[source.index('intent=${1:-}'):source.index('for tool in ')]
+        start = source.index('case "$package_manager" in')
+        database = source[start:source.index('\nesac', start) + len('\nesac')]
+        self.program = (fail + '\n' + arguments + database + '\nprintf "%s\\n" "$package_manager"\n')
+        for original, replacement in (('/etc/openwrt_release', self.release),
+                                      ('/lib/apk/db/installed', self.apk_database),
+                                      ('/usr/lib/opkg/status', self.opkg_database)):
+            self.program = self.program.replace(original, shlex.quote(str(replacement)))
+
+    def check(self, version, mode=None, *, declared=None, profile='current-411',
+              actual=None, distribution='BoltWrt', target='x86/64', intent='enabled'):
+        self.release.write_text('DISTRIB_ID=' + shlex.quote(distribution) + '\nDISTRIB_RELEASE=' +
+                                shlex.quote(version if actual is None else actual) + '\nDISTRIB_TARGET=' +
+                                shlex.quote(target) + '\n')
+        environment = dict(os.environ, PATH=str(self.bin) + ':' + os.environ['PATH'],
+                           BOLTWRT_TEST_BASELINE_PROFILE=profile)
+        environment.pop('BOLTWRT_TEST_RELEASE', None)
+        if declared is not None:
+            environment['BOLTWRT_TEST_RELEASE'] = declared
+        arguments = [intent, version] + ([] if mode is None else [mode])
+        return subprocess.run([*self.shell, '-eu', '-c', self.program, 'fixture', *arguments],
+                              env=environment, capture_output=True, text=True, timeout=10)
+
+    def test_historical_baselines_keep_their_fixed_package_manager_contract(self):
+        for version, manager in (('3.1.2', 'opkg'), ('4.0.0', 'apk'), ('4.1.1', 'apk')):
+            with self.subTest(version=version):
+                result = self.check(version)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), manager)
+        for version in ('4.1.2', '4.2.0-rc1', '5.0.0'):
+            with self.subTest(version=version):
+                self.assertNotEqual(self.check(version, 'baseline', declared=version).returncode, 0)
+
+    def test_fresh_candidates_follow_the_declared_build_release(self):
+        for version in ('4.0.1', '4.1.1', '4.1.2', '4.1.3', '4.2.0-rc1', '4.10.0'):
+            for intent in ('enabled', 'disabled'):
+                with self.subTest(version=version, intent=intent):
+                    result = self.check(version, 'candidate', declared=version, intent=intent)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), 'apk')
+
+    def test_candidate_requires_matching_declared_release_and_current_profile(self):
+        for declared, profile in ((None, 'current-411'), ('4.1.3', 'current-411'),
+                                  ('4.1.2', 'legacy-400'), ('4.1.2', '')):
+            with self.subTest(declared=declared, profile=profile):
+                self.assertNotEqual(self.check('4.1.2', 'candidate', declared=declared,
+                                              profile=profile).returncode, 0)
+
+    def test_unknown_or_malformed_candidate_contracts_are_rejected(self):
+        for version in ('4.0.0', '4.01.1', '4.1.02', '4.1.2-rc0', '5.0.0',
+                        '4.1.2;true', '4.1.2\n5.0.0', ''):
+            with self.subTest(version=version):
+                self.assertNotEqual(self.check(version, 'candidate', declared=version).returncode, 0)
+        self.assertNotEqual(self.check('4.1.2', 'ignore', declared='4.1.2').returncode, 0)
+        self.assertNotEqual(self.check('4.1.2', 'candidate', declared='4.1.2', intent='ignore').returncode, 0)
+
+    def test_candidate_identity_and_apk_database_remain_required(self):
+        for identity in ({'actual': '4.1.1'}, {'distribution': 'OpenWrt'}, {'target': 'mediatek/filogic'}):
+            with self.subTest(identity=identity):
+                self.assertNotEqual(self.check('4.1.2', 'candidate', declared='4.1.2', **identity).returncode, 0)
+        self.apk_database.unlink()
+        result = self.check('4.1.2', 'candidate', declared='4.1.2')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('source APK database/executable absent', result.stderr)
+        self.apk_database.touch()
+        (self.bin / 'apk').unlink()
+        self.assertNotEqual(self.check('4.1.2', 'candidate', declared='4.1.2').returncode, 0)
+
+
 class FixtureMarkerTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='boltwrt-marker-')
@@ -82,6 +171,22 @@ class FixtureMarkerTests(unittest.TestCase):
 
 
 class FixtureDispatchTests(unittest.TestCase):
+    def test_preparation_distinguishes_candidates_from_historical_baselines(self):
+        runner = runner_module()
+        for version, upgraded, mode in (('4.1.2', False, 'candidate'),
+                                         ('4.1.1', True, 'baseline'), ('4.0.0', True, 'baseline')):
+            with self.subTest(version=version, upgraded=upgraded):
+                case = runner.Case.__new__(runner.Case)
+                case.args = SimpleNamespace(intent='enabled', fixture_profile='legacy-400',
+                                            upgrade_image=Path('candidate.img.gz') if upgraded else None)
+                case.fixture = 'passwall-411.lua'
+                case.upload, case.step = Mock(), Mock()
+                case.prepare_fixture(version)
+                command = next(call.args[1] for call in case.step.call_args_list
+                               if call.args[0] == 'prepare-common-original')
+                self.assertEqual(shlex.split(command),
+                                 ['sh', '/tmp/prepare-312-fixture.sh', 'enabled', version, mode])
+
     def test_fresh_reboot_entry_uses_fresh_marker_semantics(self):
         runner = runner_module()
         with tempfile.TemporaryDirectory(prefix='boltwrt-dispatch-') as temporary:
