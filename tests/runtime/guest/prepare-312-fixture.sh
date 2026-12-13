@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run only inside an isolated, freshly booted official x86 guest.
+# Run only inside an isolated, freshly booted baseline or candidate x86 guest.
 # This creates a fixture and a preflight backup; it never flashes or reboots.
 set -eu
 export LC_ALL=C
@@ -10,7 +10,27 @@ trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FIXTURE_PREPARE_INCOMPLETE: inspect this g
 [ "$(id -u)" = 0 ] || fail 'root required in the disposable guest'
 intent=${1:-}
 source_version=${2:-3.1.2}
-case "$intent/$source_version" in enabled/3.1.2|disabled/3.1.2|enabled/4.0.0|disabled/4.0.0|enabled/4.1.1|disabled/4.1.1) ;; *) fail 'usage: prepare-312-fixture.sh enabled|disabled [3.1.2|4.0.0|4.1.1]';; esac
+preparation_mode=${3:-baseline}
+[ "$#" -le 3 ] || fail 'too many fixture arguments'
+case "$intent" in enabled|disabled) ;; *) fail 'expected enabled or disabled intent';; esac
+case "$preparation_mode" in
+    baseline)
+        # Historical inputs retain their explicit, independently hash-pinned contract.
+        case "$source_version" in
+            3.1.2) package_manager=opkg;;
+            4.0.0|4.1.1) package_manager=apk;;
+            *) fail 'unsupported historical baseline';;
+        esac
+        ;;
+    candidate)
+        [ -n "${BOLTWRT_TEST_RELEASE:-}" ] && [ "$source_version" = "$BOLTWRT_TEST_RELEASE" ] || fail 'candidate differs from the declared build release'
+        [ "${BOLTWRT_TEST_BASELINE_PROFILE:-}" = current-411 ] || fail 'candidate requires the current APK configuration profile'
+        case "$source_version" in ''|*[!0-9.rc-]*) fail 'unsupported candidate release format';; esac
+        printf '%s\n' "$source_version" | grep -Eq '^(4\.0\.1|4\.[1-9][0-9]*\.(0|[1-9][0-9]*)(-rc[1-9][0-9]*)?)$' || fail 'unsupported candidate release format'
+        package_manager=apk
+        ;;
+    *) fail 'expected baseline or candidate preparation mode';;
+esac
 . /etc/openwrt_release
 [ "$DISTRIB_ID/$DISTRIB_RELEASE/$DISTRIB_TARGET" = "BoltWrt/$source_version/x86/64" ] || fail 'unexpected source release or target'
 for tool in uci openssl sha256sum ls awk sysupgrade tar haproxy cmp mktemp sed grep; do
@@ -20,9 +40,9 @@ root=/root/boltwrt-upgrade-fixture
 negative=/usr/local/boltwrt-upgrade-negative-control
 [ ! -e "$root" ] && [ ! -L "$root" ] || fail 'fixture directory already exists'
 [ ! -e "$negative" ] && [ ! -L "$negative" ] || fail 'negative control already exists'
-case "$source_version" in
-    3.1.2) [ -f /usr/lib/opkg/status ] && command -v opkg >/dev/null || fail 'source opkg database/executable absent';;
-    4.0.0|4.1.1) [ -f /lib/apk/db/installed ] && command -v apk >/dev/null || fail 'source APK database/executable absent';;
+case "$package_manager" in
+    opkg) [ -f /usr/lib/opkg/status ] && command -v opkg >/dev/null || fail 'source opkg database/executable absent';;
+    apk) [ -f /lib/apk/db/installed ] && command -v apk >/dev/null || fail 'source APK database/executable absent';;
 esac
 [ -x /etc/init.d/haproxy ] || fail 'old haproxy init absent'
 [ -f /rom/etc/haproxy.cfg ] && cmp -s /etc/haproxy.cfg /rom/etc/haproxy.cfg || fail 'haproxy config is not the untouched image default'
